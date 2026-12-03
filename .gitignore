@@ -1,0 +1,16 @@
+# Секреты
+.env
+
+# Окружение Python
+.venv/
+__pycache__/
+*.pyc
+
+# Данные, которые не должны попадать в историю версий
+data/*
+!data/.gitkeep
+media/*
+!media/.gitkeep
+backups/*
+!backups/.gitkeep
+*.db
