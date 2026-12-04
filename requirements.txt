@@ -1,5 +1,6 @@
 aiogram>=3.4,<4
 python-dotenv>=1.0
 SQLAlchemy>=2.0,<3
+greenlet>=3.0
 aiosqlite>=0.19
 alembic>=1.13
