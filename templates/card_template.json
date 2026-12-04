@@ -1,8 +1,8 @@
 {
   "id": "",
-  "title": "",
-  "subtitle": "",
-  "text": "",
+  "title": {"ru": "", "en": "", "hy": ""},
+  "subtitle": {"ru": "", "en": "", "hy": ""},
+  "text": {"ru": "", "en": "", "hy": ""},
   "contact": "",
   "link": "",
   "lat": null,

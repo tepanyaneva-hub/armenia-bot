@@ -3,7 +3,6 @@ import html
 import json
 import logging
 import math
-import os
 import socket
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -21,9 +20,15 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-from app.config import BLOG_URL, BOT_TOKEN, DATA_FILE, DONATE_URL
+from app.config import BLOG_URL, BOT_TOKEN, DATA_FILE, DONATE_URL, PROXY_URL
+from app.db.migrate import run_migrations
+from app.db.queries import get_language, set_language
+from app.i18n import LANGUAGES, t, tr
 
 router = Router()
+
+CHOOSE_LANGUAGE = "Выберите язык / Choose your language / Ընտրեք լեզուն"
+LANG_BUTTONS = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English", "hy": "🇦🇲 Հայերեն"}
 
 
 def load_data() -> dict:
@@ -51,100 +56,165 @@ def map_link(lat, lon) -> str:
 
 # ---------- клавиатуры ----------
 
-def main_menu(data: dict) -> InlineKeyboardMarkup:
+def lang_picker_kb() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=LANG_BUTTONS[code], callback_data=f"lang:{code}")]
+        for code in LANGUAGES
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def main_menu(data: dict, lang: str) -> InlineKeyboardMarkup:
     rows = []
     for key, sec in data["sections"].items():
-        rows.append([InlineKeyboardButton(text=sec["title"], callback_data=f"sec:{key}")])
-    rows.append([InlineKeyboardButton(text="📍 Что рядом со мной", callback_data="nearby")])
+        rows.append(
+            [InlineKeyboardButton(text=tr(sec["title"], lang), callback_data=f"sec:{key}")]
+        )
+    rows.append([InlineKeyboardButton(text=t(lang, "nearby_btn"), callback_data="nearby")])
     extra = []
     if BLOG_URL:
-        extra.append(InlineKeyboardButton(text="📖 Блог", url=BLOG_URL))
-    extra.append(InlineKeyboardButton(text="💛 Поддержать проект", callback_data="donate"))
+        extra.append(InlineKeyboardButton(text=t(lang, "blog_btn"), url=BLOG_URL))
+    extra.append(InlineKeyboardButton(text=t(lang, "donate_btn"), callback_data="donate"))
     rows.append(extra)
+    rows.append([InlineKeyboardButton(text=t(lang, "language_btn"), callback_data="lang_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def back_to_menu() -> list:
-    return [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]
+def back_to_menu(lang: str) -> list:
+    return [InlineKeyboardButton(text=t(lang, "back_menu"), callback_data="menu")]
 
 
-def section_kb(key: str, items: list) -> InlineKeyboardMarkup:
+def section_kb(key: str, items: list, lang: str) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=i["title"], callback_data=f"item:{key}:{i['id']}")]
+        [InlineKeyboardButton(text=tr(i["title"], lang), callback_data=f"item:{key}:{i['id']}")]
         for i in items
     ]
-    rows.append(back_to_menu())
+    rows.append(back_to_menu(lang))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def item_kb(key: str, item: dict) -> InlineKeyboardMarkup:
+def item_kb(key: str, item: dict, lang: str) -> InlineKeyboardMarkup:
     rows = []
     if item.get("link"):
-        rows.append([InlineKeyboardButton(text="🔗 Читать подробнее", url=item["link"])])
+        rows.append([InlineKeyboardButton(text=t(lang, "read_more"), url=item["link"])])
     if item.get("lat") is not None and item.get("lon") is not None:
         rows.append(
-            [InlineKeyboardButton(text="🗺 Открыть на карте", url=map_link(item["lat"], item["lon"]))]
+            [
+                InlineKeyboardButton(
+                    text=t(lang, "open_map"), url=map_link(item["lat"], item["lon"])
+                )
+            ]
         )
-    rows.append([InlineKeyboardButton(text="⬅️ Назад к списку", callback_data=f"sec:{key}")])
-    rows.append(back_to_menu())
+    rows.append([InlineKeyboardButton(text=t(lang, "back_list"), callback_data=f"sec:{key}")])
+    rows.append(back_to_menu(lang))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ---------- обработчики ----------
+# ---------- язык ----------
 
-WELCOME = (
-    "Привет! 👋 Это «Армения изнутри»: бесплатный путеводитель по Гюмри, "
-    "Шираку и Лори.\n\nВыберите раздел:"
-)
+async def require_lang_cb(call: CallbackQuery) -> str | None:
+    """Язык пользователя. Если ещё не выбран, предлагаем выбрать."""
+    lang = await get_language(call.from_user.id)
+    if lang is None:
+        await call.message.answer(CHOOSE_LANGUAGE, reply_markup=lang_picker_kb())
+        await call.answer()
+    return lang
+
+
+async def require_lang_msg(message: Message) -> str | None:
+    lang = await get_language(message.from_user.id)
+    if lang is None:
+        await message.answer(CHOOSE_LANGUAGE, reply_markup=lang_picker_kb())
+    return lang
 
 
 @router.message(CommandStart())
 async def start(message: Message):
-    await message.answer(WELCOME, reply_markup=main_menu(load_data()))
+    lang = await get_language(message.from_user.id)
+    if lang is None:
+        await message.answer(CHOOSE_LANGUAGE, reply_markup=lang_picker_kb())
+        return
+    await message.answer(t(lang, "welcome"), reply_markup=main_menu(load_data(), lang))
 
+
+@router.message(Command("language"))
+async def language_cmd(message: Message):
+    await message.answer(CHOOSE_LANGUAGE, reply_markup=lang_picker_kb())
+
+
+@router.callback_query(F.data == "lang_menu")
+async def lang_menu_cb(call: CallbackQuery):
+    await call.message.edit_text(CHOOSE_LANGUAGE, reply_markup=lang_picker_kb())
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("lang:"))
+async def lang_chosen_cb(call: CallbackQuery):
+    code = call.data.split(":", 1)[1]
+    if code not in LANGUAGES:
+        await call.answer()
+        return
+    await set_language(call.from_user.id, code)
+    await call.message.edit_text(t(code, "welcome"), reply_markup=main_menu(load_data(), code))
+    await call.answer()
+
+
+# ---------- меню и разделы ----------
 
 @router.message(Command("menu"))
 async def menu_cmd(message: Message):
-    await message.answer("Главное меню:", reply_markup=main_menu(load_data()))
+    lang = await require_lang_msg(message)
+    if lang:
+        await message.answer(t(lang, "main_menu"), reply_markup=main_menu(load_data(), lang))
 
 
 @router.callback_query(F.data == "menu")
 async def menu_cb(call: CallbackQuery):
-    await call.message.edit_text("Главное меню:", reply_markup=main_menu(load_data()))
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
+    await call.message.edit_text(t(lang, "main_menu"), reply_markup=main_menu(load_data(), lang))
     await call.answer()
 
 
 @router.callback_query(F.data.startswith("sec:"))
 async def section_cb(call: CallbackQuery):
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
     key = call.data.split(":", 1)[1]
     sec = load_data()["sections"].get(key)
     if not sec:
-        await call.answer("Раздел не найден", show_alert=True)
+        await call.answer(t(lang, "section_not_found"), show_alert=True)
         return
-    text = f"<b>{esc(sec['title'])}</b>\n\n{esc(sec.get('intro', ''))}"
+    text = f"<b>{esc(tr(sec['title'], lang))}</b>\n\n{esc(tr(sec.get('intro', ''), lang))}"
     if not sec["items"]:
-        text += "\n\nПока здесь пусто. Материалы скоро появятся."
-    await call.message.edit_text(text, reply_markup=section_kb(key, sec["items"]))
+        text += f"\n\n{esc(t(lang, 'empty_section'))}"
+    await call.message.edit_text(text, reply_markup=section_kb(key, sec["items"], lang))
     await call.answer()
 
 
 @router.callback_query(F.data.startswith("item:"))
 async def item_cb(call: CallbackQuery):
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
     _, key, item_id = call.data.split(":", 2)
     sec = load_data()["sections"].get(key, {})
     item = next((i for i in sec.get("items", []) if i["id"] == item_id), None)
     if not item:
-        await call.answer("Не нашла эту карточку", show_alert=True)
+        await call.answer(t(lang, "card_not_found"), show_alert=True)
         return
-    parts = [f"<b>{esc(item['title'])}</b>"]
-    if item.get("subtitle"):
-        parts.append(f"<i>{esc(item['subtitle'])}</i>")
+    parts = [f"<b>{esc(tr(item['title'], lang))}</b>"]
+    subtitle = tr(item.get("subtitle", ""), lang)
+    if subtitle:
+        parts.append(f"<i>{esc(subtitle)}</i>")
     parts.append("")
-    parts.append(esc(item.get("text", "")))
+    parts.append(esc(tr(item.get("text", ""), lang)))
     if item.get("contact"):
         parts.append(f"\n📞 {esc(item['contact'])}")
     await call.message.edit_text(
-        "\n".join(parts), reply_markup=item_kb(key, item), disable_web_page_preview=True
+        "\n".join(parts), reply_markup=item_kb(key, item, lang), disable_web_page_preview=True
     )
     await call.answer()
 
@@ -153,21 +223,23 @@ async def item_cb(call: CallbackQuery):
 
 @router.callback_query(F.data == "nearby")
 async def nearby_cb(call: CallbackQuery):
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
     kb = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="📍 Отправить моё местоположение", request_location=True)]],
+        keyboard=[[KeyboardButton(text=t(lang, "share_location"), request_location=True)]],
         resize_keyboard=True,
         one_time_keyboard=True,
     )
-    await call.message.answer(
-        "Нажмите кнопку ниже, и я покажу ближайшие места.\n"
-        "Местоположение я нигде не сохраняю.",
-        reply_markup=kb,
-    )
+    await call.message.answer(t(lang, "nearby_prompt"), reply_markup=kb)
     await call.answer()
 
 
 @router.message(F.location)
 async def location_handler(message: Message):
+    lang = await require_lang_msg(message)
+    if not lang:
+        return
     lat, lon = message.location.latitude, message.location.longitude
     data = load_data()
     found = []
@@ -175,24 +247,24 @@ async def location_handler(message: Message):
         for item in sec["items"]:
             if item.get("lat") is not None and item.get("lon") is not None:
                 d = haversine_km(lat, lon, item["lat"], item["lon"])
-                found.append((d, sec["title"], item))
+                found.append((d, tr(sec["title"], lang), item))
     found.sort(key=lambda x: x[0])
-    await message.answer("Ищу рядом...", reply_markup=ReplyKeyboardRemove())
+    await message.answer(t(lang, "searching"), reply_markup=ReplyKeyboardRemove())
     if not found:
-        await message.answer(
-            "Пока в базе нет мест с координатами. Скоро они появятся.",
-            reply_markup=main_menu(data),
-        )
+        await message.answer(t(lang, "no_places"), reply_markup=main_menu(data, lang))
         return
-    lines = ["<b>Ближайшее к вам:</b>\n"]
+    lines = [f"<b>{esc(t(lang, 'nearest'))}</b>\n"]
     for d, sec_title, item in found[:5]:
-        dist = f"{d:.1f} км" if d >= 1 else f"{int(d * 1000)} м"
+        if d >= 1:
+            dist = f"{d:.1f} {t(lang, 'km')}"
+        else:
+            dist = f"{int(d * 1000)} {t(lang, 'm')}"
         lines.append(
-            f"• <b>{esc(item['title'])}</b> ({esc(sec_title)}), {dist}\n"
-            f"  <a href=\"{map_link(item['lat'], item['lon'])}\">на карте</a>"
+            f"• <b>{esc(tr(item['title'], lang))}</b> ({esc(sec_title)}), {dist}\n"
+            f"  <a href=\"{map_link(item['lat'], item['lon'])}\">{esc(t(lang, 'on_map'))}</a>"
         )
     await message.answer(
-        "\n".join(lines), reply_markup=main_menu(data), disable_web_page_preview=True
+        "\n".join(lines), reply_markup=main_menu(data, lang), disable_web_page_preview=True
     )
 
 
@@ -200,22 +272,24 @@ async def location_handler(message: Message):
 
 @router.callback_query(F.data == "donate")
 async def donate_cb(call: CallbackQuery):
-    text = (
-        "💛 Путеводитель бесплатный и останется таким. Если он вам помог и хочется "
-        "сказать спасибо, можно поддержать проект любой суммой. Это полностью добровольно.\n\n"
-        "Деньги идут на хостинг, поездки и новые материалы."
-    )
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
     rows = []
     if DONATE_URL:
-        rows.append([InlineKeyboardButton(text="Поддержать", url=DONATE_URL)])
-    rows.append(back_to_menu())
-    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        rows.append([InlineKeyboardButton(text=t(lang, "donate_open"), url=DONATE_URL)])
+    rows.append(back_to_menu(lang))
+    await call.message.edit_text(
+        esc(t(lang, "donate_text")), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
     await call.answer()
 
 
 @router.message()
 async def fallback(message: Message):
-    await message.answer("Выберите раздел в меню 👇", reply_markup=main_menu(load_data()))
+    lang = await require_lang_msg(message)
+    if lang:
+        await message.answer(t(lang, "fallback"), reply_markup=main_menu(load_data(), lang))
 
 
 async def main():
@@ -225,10 +299,12 @@ async def main():
             "и впишите туда токен от @BotFather."
         )
     logging.basicConfig(level=logging.INFO)
-    # Настройки сети. PROXY_URL (необязательно) задаётся в .env,
-    # например: PROXY_URL=http://127.0.0.1:8080
-    proxy = os.getenv("PROXY_URL", "").strip() or None
-    session = AiohttpSession(proxy=proxy, timeout=120)
+
+    # Обновляем структуру базы данных (с резервной копией, если база уже есть)
+    await asyncio.to_thread(run_migrations)
+
+    # Настройки сети. PROXY_URL (необязательно) задаётся в .env
+    session = AiohttpSession(proxy=PROXY_URL or None, timeout=120)
     session._connector_init["family"] = socket.AF_INET  # только IPv4
     bot = Bot(
         BOT_TOKEN,
