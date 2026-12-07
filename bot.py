@@ -31,6 +31,7 @@ from app.db.queries import (
     get_objects,
     set_language,
 )
+from app.handlers import admin
 from app.i18n import LANGUAGES, t, tr
 
 router = Router()
@@ -350,6 +351,7 @@ async def main():
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
+    dp.include_router(admin.router)  # админка должна идти первой
     dp.include_router(router)
     await dp.start_polling(bot)
 

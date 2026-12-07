@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 
 from app.db.models import (
+    STATUS_DRAFT,
+    STATUS_HIDDEN,
     STATUS_VERIFIED,
     Category,
     Contact,
@@ -176,3 +178,85 @@ async def get_counts() -> dict:
             "objects": await count(GuideObject),
             "verified": await count(GuideObject, GuideObject.status == STATUS_VERIFIED),
         }
+
+
+# ---------- админка ----------
+
+async def get_regions() -> list[dict]:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Region).where(Region.is_active.is_(True)).order_by(Region.id)
+        )
+        return [
+            {"id": r.id, "kind": r.kind, "parent_id": r.parent_id, "name": r.name or {}}
+            for r in result.scalars().all()
+        ]
+
+
+async def create_object(
+    *, category_id: int, region_id: int | None, title: dict, description: dict | None,
+    address: dict | None, lat: float | None, lon: float | None,
+) -> int:
+    """Создаёт карточку как черновик и возвращает её номер."""
+    async with SessionLocal() as session:
+        obj = GuideObject(
+            category_id=category_id,
+            region_id=region_id,
+            title=title,
+            description=description,
+            address=address,
+            lat=lat,
+            lon=lon,
+            status=STATUS_DRAFT,
+        )
+        session.add(obj)
+        await session.commit()
+        return obj.id
+
+
+async def list_objects_admin(category_key: str) -> list[dict]:
+    """Все карточки раздела, в том числе черновики и скрытые."""
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(GuideObject.id, GuideObject.title, GuideObject.status)
+            .join(Category, GuideObject.category_id == Category.id)
+            .where(Category.key == category_key)
+            .order_by(GuideObject.id)
+        )
+        return [
+            {"id": r.id, "title": r.title or {}, "status": r.status} for r in result.all()
+        ]
+
+
+async def get_object_admin(object_id: int) -> dict | None:
+    async with SessionLocal() as session:
+        obj = await session.get(GuideObject, object_id)
+        if obj is None:
+            return None
+        category = await session.get(Category, obj.category_id)
+        region = await session.get(Region, obj.region_id) if obj.region_id else None
+        return {
+            "id": obj.id,
+            "status": obj.status,
+            "category_key": category.key if category else "",
+            "category_icon": (category.icon or "") if category else "",
+            "category_name": (category.name or {}) if category else {},
+            "region": (region.name or {}) if region else {},
+            "title": obj.title or {},
+            "description": obj.description or {},
+            "address": obj.address or {},
+            "lat": obj.lat,
+            "lon": obj.lon,
+        }
+
+
+async def set_object_status(object_id: int, status: str) -> bool:
+    if status not in (STATUS_DRAFT, STATUS_VERIFIED, STATUS_HIDDEN):
+        return False
+    async with SessionLocal() as session:
+        obj = await session.get(GuideObject, object_id)
+        if obj is None:
+            return False
+        obj.status = status
+        await session.commit()
+        return True
