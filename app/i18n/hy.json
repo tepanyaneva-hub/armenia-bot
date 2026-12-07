@@ -22,5 +22,11 @@
   "donate_open": "Աջակցել",
   "fallback": "Ընտրեք բաժին մենյուից 👇",
   "km": "կմ",
-  "m": "մ"
+  "m": "մ",
+  "link_map": "🗺 Քարտեզ",
+  "link_blog": "📖 Բլոգ",
+  "link_video": "🎬 Տեսանյութ",
+  "link_website": "🌐 Կայք",
+  "link_article": "📄 Հոդված",
+  "link_other": "🔗 Հղում"
 }

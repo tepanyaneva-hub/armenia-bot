@@ -23,6 +23,5 @@ BLOG_URL = os.getenv("BLOG_URL", "").strip()
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 ADMIN_IDS = _ids(os.getenv("ADMIN_IDS", ""))  # понадобится на этапе 5
 
-DATA_FILE = BASE_DIR / "data.json"  # временно, до этапа 2 (контент в SQLite)
 DB_PATH = BASE_DIR / "data" / "guide.db"
 BACKUP_DIR = BASE_DIR / "backups"

@@ -22,5 +22,11 @@
   "donate_open": "Support",
   "fallback": "Choose a section in the menu 👇",
   "km": "km",
-  "m": "m"
+  "m": "m",
+  "link_map": "🗺 Map",
+  "link_blog": "📖 Blog",
+  "link_video": "🎬 Video",
+  "link_website": "🌐 Website",
+  "link_article": "📄 Article",
+  "link_other": "🔗 Link"
 }

@@ -1,6 +1,5 @@
 import asyncio
 import html
-import json
 import logging
 import math
 import socket
@@ -20,21 +19,26 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-from app.config import BLOG_URL, BOT_TOKEN, DATA_FILE, DONATE_URL, PROXY_URL
+from app.config import BLOG_URL, BOT_TOKEN, DONATE_URL, PROXY_URL
 from app.db.migrate import run_migrations
-from app.db.queries import get_language, set_language
+from app.db.queries import (
+    get_categories,
+    get_category,
+    get_counts,
+    get_language,
+    get_nearby_candidates,
+    get_object_card,
+    get_objects,
+    set_language,
+)
 from app.i18n import LANGUAGES, t, tr
 
 router = Router()
 
 CHOOSE_LANGUAGE = "Выберите язык / Choose your language / Ընտրեք լեզուն"
 LANG_BUTTONS = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English", "hy": "🇦🇲 Հայերեն"}
-
-
-def load_data() -> dict:
-    """Читаем data.json при каждом запросе: правки видны сразу."""
-    with open(DATA_FILE, encoding="utf-8") as f:
-        return json.load(f)
+CONTACT_ICONS = {"phone": "📞", "telegram": "✈️", "instagram": "📷", "email": "✉️", "website": "🌐"}
+LINK_KINDS = {"map", "blog", "video", "website", "article"}
 
 
 def esc(value) -> str:
@@ -54,6 +58,10 @@ def map_link(lat, lon) -> str:
     return f"https://www.google.com/maps?q={lat},{lon}"
 
 
+def label(icon: str, text: str) -> str:
+    return f"{icon} {text}".strip()
+
+
 # ---------- клавиатуры ----------
 
 def lang_picker_kb() -> InlineKeyboardMarkup:
@@ -64,11 +72,16 @@ def lang_picker_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def main_menu(data: dict, lang: str) -> InlineKeyboardMarkup:
+async def main_menu(lang: str) -> InlineKeyboardMarkup:
     rows = []
-    for key, sec in data["sections"].items():
+    for cat in await get_categories():
         rows.append(
-            [InlineKeyboardButton(text=tr(sec["title"], lang), callback_data=f"sec:{key}")]
+            [
+                InlineKeyboardButton(
+                    text=label(cat["icon"], tr(cat["name"], lang)),
+                    callback_data=f"sec:{cat['key']}",
+                )
+            ]
         )
     rows.append([InlineKeyboardButton(text=t(lang, "nearby_btn"), callback_data="nearby")])
     extra = []
@@ -84,24 +97,33 @@ def back_to_menu(lang: str) -> list:
     return [InlineKeyboardButton(text=t(lang, "back_menu"), callback_data="menu")]
 
 
-def section_kb(key: str, items: list, lang: str) -> InlineKeyboardMarkup:
+def section_kb(key: str, objects: list, lang: str) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=tr(i["title"], lang), callback_data=f"item:{key}:{i['id']}")]
-        for i in items
+        [
+            InlineKeyboardButton(
+                text=tr(o["title"], lang), callback_data=f"item:{key}:{o['id']}"
+            )
+        ]
+        for o in objects
     ]
     rows.append(back_to_menu(lang))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def item_kb(key: str, item: dict, lang: str) -> InlineKeyboardMarkup:
+def item_kb(key: str, card: dict, lang: str) -> InlineKeyboardMarkup:
     rows = []
-    if item.get("link"):
-        rows.append([InlineKeyboardButton(text=t(lang, "read_more"), url=item["link"])])
-    if item.get("lat") is not None and item.get("lon") is not None:
+    for link in card["links"][:5]:
+        url = link["url"]
+        if not url.startswith(("http://", "https://")):
+            continue
+        kind = link["kind"] if link["kind"] in LINK_KINDS else "other"
+        text = tr(link["title"], lang) or t(lang, f"link_{kind}")
+        rows.append([InlineKeyboardButton(text=text, url=url)])
+    if card["lat"] is not None and card["lon"] is not None:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=t(lang, "open_map"), url=map_link(item["lat"], item["lon"])
+                    text=t(lang, "open_map"), url=map_link(card["lat"], card["lon"])
                 )
             ]
         )
@@ -134,7 +156,7 @@ async def start(message: Message):
     if lang is None:
         await message.answer(CHOOSE_LANGUAGE, reply_markup=lang_picker_kb())
         return
-    await message.answer(t(lang, "welcome"), reply_markup=main_menu(load_data(), lang))
+    await message.answer(t(lang, "welcome"), reply_markup=await main_menu(lang))
 
 
 @router.message(Command("language"))
@@ -155,7 +177,7 @@ async def lang_chosen_cb(call: CallbackQuery):
         await call.answer()
         return
     await set_language(call.from_user.id, code)
-    await call.message.edit_text(t(code, "welcome"), reply_markup=main_menu(load_data(), code))
+    await call.message.edit_text(t(code, "welcome"), reply_markup=await main_menu(code))
     await call.answer()
 
 
@@ -165,7 +187,7 @@ async def lang_chosen_cb(call: CallbackQuery):
 async def menu_cmd(message: Message):
     lang = await require_lang_msg(message)
     if lang:
-        await message.answer(t(lang, "main_menu"), reply_markup=main_menu(load_data(), lang))
+        await message.answer(t(lang, "main_menu"), reply_markup=await main_menu(lang))
 
 
 @router.callback_query(F.data == "menu")
@@ -173,7 +195,7 @@ async def menu_cb(call: CallbackQuery):
     lang = await require_lang_cb(call)
     if not lang:
         return
-    await call.message.edit_text(t(lang, "main_menu"), reply_markup=main_menu(load_data(), lang))
+    await call.message.edit_text(t(lang, "main_menu"), reply_markup=await main_menu(lang))
     await call.answer()
 
 
@@ -183,14 +205,16 @@ async def section_cb(call: CallbackQuery):
     if not lang:
         return
     key = call.data.split(":", 1)[1]
-    sec = load_data()["sections"].get(key)
-    if not sec:
+    cat = await get_category(key)
+    if not cat:
         await call.answer(t(lang, "section_not_found"), show_alert=True)
         return
-    text = f"<b>{esc(tr(sec['title'], lang))}</b>\n\n{esc(tr(sec.get('intro', ''), lang))}"
-    if not sec["items"]:
+    objects = await get_objects(key)
+    title = label(cat["icon"], tr(cat["name"], lang))
+    text = f"<b>{esc(title)}</b>\n\n{esc(tr(cat['intro'], lang))}"
+    if not objects:
         text += f"\n\n{esc(t(lang, 'empty_section'))}"
-    await call.message.edit_text(text, reply_markup=section_kb(key, sec["items"], lang))
+    await call.message.edit_text(text, reply_markup=section_kb(key, objects, lang))
     await call.answer()
 
 
@@ -199,22 +223,34 @@ async def item_cb(call: CallbackQuery):
     lang = await require_lang_cb(call)
     if not lang:
         return
-    _, key, item_id = call.data.split(":", 2)
-    sec = load_data()["sections"].get(key, {})
-    item = next((i for i in sec.get("items", []) if i["id"] == item_id), None)
-    if not item:
+    try:
+        _, key, raw_id = call.data.split(":", 2)
+        card = await get_object_card(int(raw_id))
+    except ValueError:
+        card = None
+    if not card:
         await call.answer(t(lang, "card_not_found"), show_alert=True)
         return
-    parts = [f"<b>{esc(tr(item['title'], lang))}</b>"]
-    subtitle = tr(item.get("subtitle", ""), lang)
+    parts = [f"<b>{esc(tr(card['title'], lang))}</b>"]
+    subtitle = tr(card["subtitle"], lang)
     if subtitle:
         parts.append(f"<i>{esc(subtitle)}</i>")
-    parts.append("")
-    parts.append(esc(tr(item.get("text", ""), lang)))
-    if item.get("contact"):
-        parts.append(f"\n📞 {esc(item['contact'])}")
+    region = tr(card["region"], lang)
+    if region:
+        parts.append(f"📍 {esc(region)}")
+    description = tr(card["description"], lang)
+    if description:
+        parts.append("")
+        parts.append(esc(description))
+    address = tr(card["address"], lang)
+    if address:
+        parts.append(f"\n🏠 {esc(address)}")
+    if card["contacts"]:
+        parts.append("")
+        for c in card["contacts"]:
+            parts.append(f"{CONTACT_ICONS.get(c['kind'], '•')} {esc(c['value'])}")
     await call.message.edit_text(
-        "\n".join(parts), reply_markup=item_kb(key, item, lang), disable_web_page_preview=True
+        "\n".join(parts), reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
     )
     await call.answer()
 
@@ -241,31 +277,28 @@ async def location_handler(message: Message):
     if not lang:
         return
     lat, lon = message.location.latitude, message.location.longitude
-    data = load_data()
     found = []
-    for sec in data["sections"].values():
-        for item in sec["items"]:
-            if item.get("lat") is not None and item.get("lon") is not None:
-                d = haversine_km(lat, lon, item["lat"], item["lon"])
-                found.append((d, tr(sec["title"], lang), item))
+    for obj in await get_nearby_candidates():
+        d = haversine_km(lat, lon, obj["lat"], obj["lon"])
+        found.append((d, obj))
     found.sort(key=lambda x: x[0])
     await message.answer(t(lang, "searching"), reply_markup=ReplyKeyboardRemove())
+    menu = await main_menu(lang)
     if not found:
-        await message.answer(t(lang, "no_places"), reply_markup=main_menu(data, lang))
+        await message.answer(t(lang, "no_places"), reply_markup=menu)
         return
     lines = [f"<b>{esc(t(lang, 'nearest'))}</b>\n"]
-    for d, sec_title, item in found[:5]:
+    for d, obj in found[:5]:
         if d >= 1:
             dist = f"{d:.1f} {t(lang, 'km')}"
         else:
             dist = f"{int(d * 1000)} {t(lang, 'm')}"
+        cat = label(obj["category_icon"], tr(obj["category_name"], lang))
         lines.append(
-            f"• <b>{esc(tr(item['title'], lang))}</b> ({esc(sec_title)}), {dist}\n"
-            f"  <a href=\"{map_link(item['lat'], item['lon'])}\">{esc(t(lang, 'on_map'))}</a>"
+            f"• <b>{esc(tr(obj['title'], lang))}</b> ({esc(cat)}), {dist}\n"
+            f"  <a href=\"{map_link(obj['lat'], obj['lon'])}\">{esc(t(lang, 'on_map'))}</a>"
         )
-    await message.answer(
-        "\n".join(lines), reply_markup=main_menu(data, lang), disable_web_page_preview=True
-    )
+    await message.answer("\n".join(lines), reply_markup=menu, disable_web_page_preview=True)
 
 
 # --- Пожертвования ---
@@ -289,7 +322,7 @@ async def donate_cb(call: CallbackQuery):
 async def fallback(message: Message):
     lang = await require_lang_msg(message)
     if lang:
-        await message.answer(t(lang, "fallback"), reply_markup=main_menu(load_data(), lang))
+        await message.answer(t(lang, "fallback"), reply_markup=await main_menu(lang))
 
 
 async def main():
@@ -302,6 +335,11 @@ async def main():
 
     # Обновляем структуру базы данных (с резервной копией, если база уже есть)
     await asyncio.to_thread(run_migrations)
+    counts = await get_counts()
+    logging.info(
+        "База данных: регионов %s, категорий %s, объектов %s (проверенных %s)",
+        counts["regions"], counts["categories"], counts["objects"], counts["verified"],
+    )
 
     # Настройки сети. PROXY_URL (необязательно) задаётся в .env
     session = AiohttpSession(proxy=PROXY_URL or None, timeout=120)

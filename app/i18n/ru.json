@@ -22,5 +22,11 @@
   "donate_open": "Поддержать",
   "fallback": "Выберите раздел в меню 👇",
   "km": "км",
-  "m": "м"
+  "m": "м",
+  "link_map": "🗺 Карта",
+  "link_blog": "📖 Блог",
+  "link_video": "🎬 Видео",
+  "link_website": "🌐 Сайт",
+  "link_article": "📄 Статья",
+  "link_other": "🔗 Ссылка"
 }
