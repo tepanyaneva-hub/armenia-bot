@@ -33,6 +33,7 @@ from app.db.queries import (
 )
 from app.handlers import admin
 from app.i18n import LANGUAGES, t, tr
+from app.services.media import send_photos
 
 router = Router()
 
@@ -250,9 +251,17 @@ async def item_cb(call: CallbackQuery):
         parts.append("")
         for c in card["contacts"]:
             parts.append(f"{CONTACT_ICONS.get(c['kind'], '•')} {esc(c['value'])}")
-    await call.message.edit_text(
-        "\n".join(parts), reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
-    )
+    text = "\n".join(parts)
+    if card["photos"]:
+        # Фото отправляем альбомом, а текст с кнопками отдельным сообщением под ним
+        await send_photos(call.message, card["photos"])
+        await call.message.answer(
+            text, reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
+        )
+    else:
+        await call.message.edit_text(
+            text, reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
+        )
     await call.answer()
 
 

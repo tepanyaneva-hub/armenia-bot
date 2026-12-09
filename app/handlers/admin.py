@@ -13,6 +13,10 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
 from app.db.queries import (
+    add_photo,
+    delete_all_photos,
+    delete_last_photo,
+    get_photo_ids,
     create_object,
     get_categories,
     get_object_admin,
@@ -24,6 +28,7 @@ from app.db.queries import (
     set_object_text,
 )
 from app.i18n import tr
+from app.services.media import save_local_copy, send_photos
 
 router = Router()
 # Все обработчики этого файла работают только для администраторов
@@ -59,6 +64,10 @@ class AddCard(StatesGroup):
     region = State()
     field = State()
     location = State()
+
+
+class AddPhoto(StatesGroup):
+    waiting = State()
 
 
 class EditCard(StatesGroup):
@@ -297,6 +306,7 @@ def card_text(card: dict) -> str:
         f"{code.upper()} {'✅' if card['description'].get(code) else '—'}" for code in LANGS
     )
     lines.append(f"Описание: {desc_langs}")
+    lines.append(f"Фото: {card.get('photo_count', 0)}")
     description = tr(card["description"], "ru")
     if description:
         short = description if len(description) <= 300 else description[:300] + "..."
@@ -310,7 +320,12 @@ def card_text(card: dict) -> str:
 
 
 def card_kb(card: dict) -> InlineKeyboardMarkup:
-    rows = [[btn("✏️ Изменить", f"adm:e:{card['id']}")]]
+    rows = [
+        [
+            btn("✏️ Изменить", f"adm:e:{card['id']}"),
+            btn(f"📷 Фото ({card.get('photo_count', 0)})", f"adm:p:{card['id']}"),
+        ]
+    ]
     for status in (STATUS_VERIFIED, STATUS_DRAFT, STATUS_HIDDEN):
         if status != card["status"]:
             rows.append([btn(STATUS_ACTIONS[status], f"adm:st:{card['id']}:{status}")])
@@ -516,3 +531,143 @@ async def edit_region(call: CallbackQuery, state: FSMContext):
     card = await get_object_admin(object_id)
     await call.message.edit_text("Сохранено.\n\n" + card_text(card), reply_markup=card_kb(card))
     await call.answer()
+
+
+# ---------- фото ----------
+
+def photo_menu_kb(object_id: int, count: int) -> InlineKeyboardMarkup:
+    rows = [[btn("➕ Добавить фото", f"adm:pa:{object_id}")]]
+    if count:
+        rows.append([btn("👁 Показать фото", f"adm:pv:{object_id}")])
+        rows.append(
+            [
+                btn("🗑 Удалить последнее", f"adm:pd:{object_id}"),
+                btn("🗑 Удалить все", f"adm:px:{object_id}"),
+            ]
+        )
+    rows.append([btn("⬅️ К карточке", f"adm:o:{object_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def photo_menu_text(card: dict) -> str:
+    return (
+        f"<b>{esc(tr(card['title'], 'ru'))}</b>\n"
+        f"Фото в карточке: {card['photo_count']}\n"
+        "Первое фото считается главным. Пользователи видят до 10 фото."
+    )
+
+
+@router.callback_query(F.data.startswith("adm:p:"))
+async def photo_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    card = await get_object_admin(int(call.data.split(":")[2]))
+    if not card:
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    await call.message.edit_text(
+        photo_menu_text(card), reply_markup=photo_menu_kb(card["id"], card["photo_count"])
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pa:"))
+async def photo_add_start(call: CallbackQuery, state: FSMContext):
+    object_id = int(call.data.split(":")[2])
+    await state.clear()
+    await state.set_state(AddPhoto.waiting)
+    await state.update_data(object_id=object_id, last_group=None)
+    await call.message.edit_text(
+        "Отправьте фото сообщением. Можно сразу несколько.\n"
+        "Отправляйте именно как <b>фото</b>, а не как файл. Когда закончите, нажмите «Готово».",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[btn("✅ Готово", f"adm:pdone:{object_id}")]]
+        ),
+    )
+    await call.answer()
+
+
+@router.message(AddPhoto.waiting, F.photo)
+async def photo_add(message: Message, state: FSMContext):
+    data = await state.get_data()
+    object_id = data["object_id"]
+    file_id = message.photo[-1].file_id  # самый большой размер
+    uid = await add_photo(object_id, file_id)
+    await save_local_copy(message.bot, file_id, uid)
+
+    # Если фото пришли альбомом, отвечаем один раз, а не на каждое
+    group = message.media_group_id
+    if group and group == data.get("last_group"):
+        return
+    await state.update_data(last_group=group)
+    await message.answer(
+        "✅ Фото добавлено. Можно отправить ещё или нажать «Готово».",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[btn("✅ Готово", f"adm:pdone:{object_id}")]]
+        ),
+    )
+
+
+@router.message(AddPhoto.waiting, F.document)
+async def photo_as_file(message: Message):
+    await message.answer(
+        "Это файл, а не фото. Отправьте картинку как обычное фото "
+        "(без галочки «Отправить как файл»)."
+    )
+
+
+@router.callback_query(F.data.startswith("adm:pdone:"))
+async def photo_done(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    card = await get_object_admin(int(call.data.split(":")[2]))
+    if not card:
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    await call.message.edit_text(card_text(card), reply_markup=card_kb(card))
+    await call.answer("Готово")
+
+
+@router.callback_query(F.data.startswith("adm:pv:"))
+async def photo_preview(call: CallbackQuery):
+    file_ids = await get_photo_ids(int(call.data.split(":")[2]))
+    if not file_ids:
+        await call.answer("Фото пока нет", show_alert=True)
+        return
+    await send_photos(call.message, file_ids)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pd:"))
+async def photo_delete_last(call: CallbackQuery):
+    object_id = int(call.data.split(":")[2])
+    ok = await delete_last_photo(object_id)
+    card = await get_object_admin(object_id)
+    await call.message.edit_text(
+        photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"])
+    )
+    await call.answer("Удалено" if ok else "Фото нет")
+
+
+@router.callback_query(F.data.startswith("adm:px:"))
+async def photo_delete_all_ask(call: CallbackQuery):
+    object_id = int(call.data.split(":")[2])
+    await call.message.edit_text(
+        "Удалить все фото из этой карточки?",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("🗑 Да, удалить все", f"adm:pxy:{object_id}")],
+                [btn("⬅️ Нет, назад", f"adm:p:{object_id}")],
+            ]
+        ),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pxy:"))
+async def photo_delete_all(call: CallbackQuery):
+    object_id = int(call.data.split(":")[2])
+    await delete_all_photos(object_id)
+    card = await get_object_admin(object_id)
+    await call.message.edit_text(
+        photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"])
+    )
+    await call.answer("Удалено")

@@ -15,6 +15,7 @@ from app.db.models import (
     Contact,
     GuideObject,
     Link,
+    Media,
     Region,
     User,
 )
@@ -116,8 +117,21 @@ async def get_object_card(object_id: int) -> dict | None:
                 select(Link).where(Link.object_id == obj.id).order_by(Link.sort_order, Link.id)
             )
         ).scalars().all()
+        photos = (
+            await session.execute(
+                select(Media.file_ref)
+                .where(
+                    Media.object_id == obj.id,
+                    Media.kind == "photo",
+                    Media.permission_confirmed.is_(True),
+                )
+                .order_by(Media.sort_order, Media.id)
+                .limit(10)
+            )
+        ).scalars().all()
         return {
             "id": obj.id,
+            "photos": list(photos),
             "category_key": category.key if category else "",
             "title": obj.title or {},
             "subtitle": obj.subtitle or {},
@@ -235,8 +249,16 @@ async def get_object_admin(object_id: int) -> dict | None:
             return None
         category = await session.get(Category, obj.category_id)
         region = await session.get(Region, obj.region_id) if obj.region_id else None
+        photo_count = (
+            await session.execute(
+                select(func.count(Media.id)).where(
+                    Media.object_id == obj.id, Media.kind == "photo"
+                )
+            )
+        ).scalar_one()
         return {
             "id": obj.id,
+            "photo_count": photo_count,
             "status": obj.status,
             "category_key": category.key if category else "",
             "category_icon": (category.icon or "") if category else "",
@@ -302,3 +324,69 @@ async def set_object_region(object_id: int, region_id: int | None) -> bool:
         obj.region_id = region_id
         await session.commit()
         return True
+
+
+# ---------- фото (админка) ----------
+
+async def add_photo(object_id: int, file_id: str) -> str:
+    """Добавляет фото к карточке (свои снимки: автор и разрешение не запрашиваются).
+    Возвращает uid записи."""
+    async with SessionLocal() as session:
+        count = (
+            await session.execute(
+                select(func.count(Media.id)).where(
+                    Media.object_id == object_id, Media.kind == "photo"
+                )
+            )
+        ).scalar_one()
+        media = Media(
+            object_id=object_id,
+            kind="photo",
+            storage="telegram",
+            file_ref=file_id,
+            permission_confirmed=True,
+            is_cover=(count == 0),
+            sort_order=count,
+        )
+        session.add(media)
+        await session.commit()
+        return media.uid
+
+
+async def get_photo_ids(object_id: int) -> list[str]:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Media.file_ref)
+            .where(Media.object_id == object_id, Media.kind == "photo")
+            .order_by(Media.sort_order, Media.id)
+            .limit(10)
+        )
+        return list(result.scalars().all())
+
+
+async def delete_last_photo(object_id: int) -> bool:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Media)
+            .where(Media.object_id == object_id, Media.kind == "photo")
+            .order_by(Media.sort_order.desc(), Media.id.desc())
+            .limit(1)
+        )
+        media = result.scalar_one_or_none()
+        if media is None:
+            return False
+        await session.delete(media)
+        await session.commit()
+        return True
+
+
+async def delete_all_photos(object_id: int) -> int:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Media).where(Media.object_id == object_id, Media.kind == "photo")
+        )
+        items = result.scalars().all()
+        for item in items:
+            await session.delete(item)
+        await session.commit()
+        return len(items)
