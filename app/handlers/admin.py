@@ -18,7 +18,10 @@ from app.db.queries import (
     get_object_admin,
     get_regions,
     list_objects_admin,
+    set_object_location,
+    set_object_region,
     set_object_status,
+    set_object_text,
 )
 from app.i18n import tr
 
@@ -56,6 +59,23 @@ class AddCard(StatesGroup):
     region = State()
     field = State()
     location = State()
+
+
+class EditCard(StatesGroup):
+    text = State()
+    location = State()
+
+
+# код поля -> (поле в базе, язык, подпись)
+EDIT_FIELDS = {
+    "tru": ("title", "ru", "Название (RU)"),
+    "ten": ("title", "en", "Название (EN)"),
+    "thy": ("title", "hy", "Название (HY)"),
+    "dru": ("description", "ru", "Описание (RU)"),
+    "den": ("description", "en", "Описание (EN)"),
+    "dhy": ("description", "hy", "Описание (HY)"),
+    "adr": ("address", "ru", "Адрес"),
+}
 
 
 def esc(value) -> str:
@@ -273,6 +293,10 @@ def card_text(card: dict) -> str:
     if region:
         lines.append(f"Регион: {esc(region)}")
     lines.append(f"Название: {langs}")
+    desc_langs = " ".join(
+        f"{code.upper()} {'✅' if card['description'].get(code) else '—'}" for code in LANGS
+    )
+    lines.append(f"Описание: {desc_langs}")
     description = tr(card["description"], "ru")
     if description:
         short = description if len(description) <= 300 else description[:300] + "..."
@@ -286,7 +310,7 @@ def card_text(card: dict) -> str:
 
 
 def card_kb(card: dict) -> InlineKeyboardMarkup:
-    rows = []
+    rows = [[btn("✏️ Изменить", f"adm:e:{card['id']}")]]
     for status in (STATUS_VERIFIED, STATUS_DRAFT, STATUS_HIDDEN):
         if status != card["status"]:
             rows.append([btn(STATUS_ACTIONS[status], f"adm:st:{card['id']}:{status}")])
@@ -347,3 +371,148 @@ async def change_status(call: CallbackQuery):
     card = await get_object_admin(int(raw_id))
     await call.message.edit_text(card_text(card), reply_markup=card_kb(card))
     await call.answer("Готово")
+
+
+# ---------- редактирование карточки ----------
+
+def edit_menu_kb(object_id: int) -> InlineKeyboardMarkup:
+    def b(label: str, code: str) -> InlineKeyboardButton:
+        return btn(label, f"adm:ef:{object_id}:{code}")
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b("Назв. RU", "tru"), b("Назв. EN", "ten"), b("Назв. HY", "thy")],
+            [b("Опис. RU", "dru"), b("Опис. EN", "den"), b("Опис. HY", "dhy")],
+            [b("Адрес", "adr"), b("Место на карте", "loc"), b("Регион", "reg")],
+            [btn("⬅️ К карточке", f"adm:o:{object_id}")],
+        ]
+    )
+
+
+async def send_card(message: Message, object_id: int, prefix: str):
+    card = await get_object_admin(object_id)
+    if not card:
+        await message.answer("Карточка не найдена. Админка: /admin")
+        return
+    await message.answer(f"{prefix}\n\n{card_text(card)}", reply_markup=card_kb(card))
+
+
+@router.callback_query(F.data.startswith("adm:e:"))
+async def edit_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    object_id = int(call.data.split(":")[2])
+    card = await get_object_admin(object_id)
+    if not card:
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    await call.message.edit_text(
+        f"<b>{esc(tr(card['title'], 'ru'))}</b>\n\nЧто изменить?",
+        reply_markup=edit_menu_kb(object_id),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:ef:"))
+async def edit_field(call: CallbackQuery, state: FSMContext):
+    _, _, raw_id, code = call.data.split(":")
+    object_id = int(raw_id)
+    card = await get_object_admin(object_id)
+    if not card:
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    await state.clear()
+    back = [btn("⬅️ Отмена", f"adm:e:{object_id}")]
+
+    if code == "reg":
+        rows = []
+        for r in await get_regions():
+            prefix = "• " if r["kind"] == "city" else ""
+            rows.append([btn(prefix + tr(r["name"], "ru"), f"adm:er:{object_id}:{r['id']}")])
+        rows.append([btn("Без региона", f"adm:er:{object_id}:0")])
+        rows.append(back)
+        await call.message.edit_text(
+            "Выберите регион:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+        )
+    elif code == "loc":
+        await state.set_state(EditCard.location)
+        await state.update_data(object_id=object_id)
+        current = "не задано"
+        if card["lat"] is not None and card["lon"] is not None:
+            current = f"{card['lat']:.5f}, {card['lon']:.5f}"
+        await call.message.edit_text(
+            f"<b>Место на карте</b>\nСейчас: {current}\n\n"
+            "Нажмите скрепку 📎, выберите «Геопозиция», передвиньте метку в нужную точку "
+            "и отправьте.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[btn("🗑 Очистить", f"adm:ec:{object_id}:loc")], back]
+            ),
+        )
+    elif code in EDIT_FIELDS:
+        kind, lang, label = EDIT_FIELDS[code]
+        await state.set_state(EditCard.text)
+        await state.update_data(object_id=object_id, code=code)
+        current = card[kind].get(lang) or "—"
+        if len(current) > 500:
+            current = current[:500] + "..."
+        rows = []
+        if code != "tru":
+            rows.append([btn("🗑 Очистить", f"adm:ec:{object_id}:{code}")])
+        rows.append(back)
+        await call.message.edit_text(
+            f"<b>{esc(label)}</b>\nСейчас: {esc(current)}\n\nНапишите новый текст сообщением.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+    else:
+        await call.answer()
+        return
+    await call.answer()
+
+
+@router.message(EditCard.text, F.text, ~F.text.startswith("/"))
+async def edit_text_value(message: Message, state: FSMContext):
+    data = await state.get_data()
+    kind, lang, _ = EDIT_FIELDS[data["code"]]
+    await set_object_text(data["object_id"], kind, lang, message.text.strip())
+    await state.clear()
+    await send_card(message, data["object_id"], "Сохранено.")
+
+
+@router.message(EditCard.location, F.location)
+async def edit_location_value(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await set_object_location(
+        data["object_id"], message.location.latitude, message.location.longitude
+    )
+    await state.clear()
+    await send_card(message, data["object_id"], "Сохранено.")
+
+
+@router.callback_query(F.data.startswith("adm:ec:"))
+async def edit_clear(call: CallbackQuery, state: FSMContext):
+    _, _, raw_id, code = call.data.split(":")
+    object_id = int(raw_id)
+    await state.clear()
+    if code == "loc":
+        ok = await set_object_location(object_id, None, None)
+    elif code in EDIT_FIELDS:
+        kind, lang, _ = EDIT_FIELDS[code]
+        ok = await set_object_text(object_id, kind, lang, None)
+    else:
+        ok = False
+    if not ok:
+        await call.answer("Не удалось очистить (название не может быть пустым)", show_alert=True)
+        return
+    card = await get_object_admin(object_id)
+    await call.message.edit_text("Очищено.\n\n" + card_text(card), reply_markup=card_kb(card))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:er:"))
+async def edit_region(call: CallbackQuery, state: FSMContext):
+    _, _, raw_id, raw_region = call.data.split(":")
+    object_id = int(raw_id)
+    await state.clear()
+    await set_object_region(object_id, int(raw_region) or None)
+    card = await get_object_admin(object_id)
+    await call.message.edit_text("Сохранено.\n\n" + card_text(card), reply_markup=card_kb(card))
+    await call.answer()

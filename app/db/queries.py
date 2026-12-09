@@ -260,3 +260,45 @@ async def set_object_status(object_id: int, status: str) -> bool:
         obj.status = status
         await session.commit()
         return True
+
+
+async def set_object_text(object_id: int, field: str, lang: str, value: str | None) -> bool:
+    """Меняет (или очищает, если value=None) текст карточки на одном языке.
+    field: title, description или address. Название нельзя оставить пустым."""
+    if field not in ("title", "description", "address"):
+        return False
+    async with SessionLocal() as session:
+        obj = await session.get(GuideObject, object_id)
+        if obj is None:
+            return False
+        current = dict(getattr(obj, field) or {})
+        if value:
+            current[lang] = value
+        else:
+            current.pop(lang, None)
+        if field == "title" and not current:
+            return False
+        setattr(obj, field, current or None)
+        await session.commit()
+        return True
+
+
+async def set_object_location(object_id: int, lat: float | None, lon: float | None) -> bool:
+    async with SessionLocal() as session:
+        obj = await session.get(GuideObject, object_id)
+        if obj is None:
+            return False
+        obj.lat = lat
+        obj.lon = lon
+        await session.commit()
+        return True
+
+
+async def set_object_region(object_id: int, region_id: int | None) -> bool:
+    async with SessionLocal() as session:
+        obj = await session.get(GuideObject, object_id)
+        if obj is None:
+            return False
+        obj.region_id = region_id
+        await session.commit()
+        return True
