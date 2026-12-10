@@ -181,6 +181,7 @@ async def get_nearby_candidates() -> list[dict]:
                 GuideObject.title,
                 GuideObject.lat,
                 GuideObject.lon,
+                Category.key,
                 Category.icon,
                 Category.name,
             )
@@ -197,6 +198,7 @@ async def get_nearby_candidates() -> list[dict]:
                 "title": r.title or {},
                 "lat": r.lat,
                 "lon": r.lon,
+                "category_key": r.key,
                 "category_icon": r.icon or "",
                 "category_name": r.name or {},
             }

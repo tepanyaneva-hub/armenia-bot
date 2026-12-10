@@ -358,34 +358,117 @@ async def nearby_cb(call: CallbackQuery):
     await call.answer()
 
 
+RADIUS_OPTIONS = (1, 5, 20, 0)  # километры, 0 = любое расстояние
+
+
+def nearby_callback(lat: float, lon: float, cat: str, radius: int) -> str:
+    """Координаты зашиты в кнопку, на сервере они не сохраняются."""
+    return f"nb:{lat:.4f}:{lon:.4f}:{cat}:{radius}"
+
+
+async def nearby_view(lat: float, lon: float, cat: str, radius: int, lang: str):
+    categories = await get_categories()
+    found = []
+    for obj in await get_nearby_candidates():
+        if cat != "all" and obj["category_key"] != cat:
+            continue
+        d = haversine_km(lat, lon, obj["lat"], obj["lon"])
+        if radius and d > radius:
+            continue
+        found.append((d, obj))
+    found.sort(key=lambda x: x[0])
+
+    rows = []
+    if not found:
+        text = esc(t(lang, "nearby_empty_filter"))
+    else:
+        lines = [f"<b>{esc(t(lang, 'nearest'))}</b>\n"]
+        for i, (d, obj) in enumerate(found[:5], 1):
+            if d >= 1:
+                dist = f"{d:.1f} {t(lang, 'km')}"
+            else:
+                dist = f"{int(d * 1000)} {t(lang, 'm')}"
+            title = tr(obj["title"], lang)
+            cat_label = label(obj["category_icon"], tr(obj["category_name"], lang))
+            lines.append(
+                f"{i}. <b>{esc(title)}</b> ({esc(cat_label)}), {dist}\n"
+                f"   <a href=\"{map_link(obj['lat'], obj['lon'])}\">{esc(t(lang, 'on_map'))}</a>"
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{i}. {title}",
+                        callback_data=f"item:{obj['category_key']}:{obj['id']}",
+                    )
+                ]
+            )
+        text = "\n".join(lines)
+
+    # Фильтр по типу объектов
+    cat_row = [
+        InlineKeyboardButton(
+            text=("✓ " if cat == "all" else "") + t(lang, "filter_all"),
+            callback_data=nearby_callback(lat, lon, "all", radius),
+        )
+    ]
+    for c in categories:
+        cat_row.append(
+            InlineKeyboardButton(
+                text=("✓ " if cat == c["key"] else "") + label(c["icon"], tr(c["name"], lang)),
+                callback_data=nearby_callback(lat, lon, c["key"], radius),
+            )
+        )
+    for i in range(0, len(cat_row), 2):
+        rows.append(cat_row[i : i + 2])
+
+    # Фильтр по расстоянию
+    radius_row = []
+    for r in RADIUS_OPTIONS:
+        name = f"{r} {t(lang, 'km')}" if r else t(lang, "radius_any")
+        radius_row.append(
+            InlineKeyboardButton(
+                text=("✓ " if radius == r else "") + name,
+                callback_data=nearby_callback(lat, lon, cat, r),
+            )
+        )
+    for i in range(0, len(radius_row), 2):
+        rows.append(radius_row[i : i + 2])
+
+    rows.append(back_to_menu(lang))
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @router.message(F.location)
 async def location_handler(message: Message):
     lang = await require_lang_msg(message)
     if not lang:
         return
     lat, lon = message.location.latitude, message.location.longitude
-    found = []
-    for obj in await get_nearby_candidates():
-        d = haversine_km(lat, lon, obj["lat"], obj["lon"])
-        found.append((d, obj))
-    found.sort(key=lambda x: x[0])
     await message.answer(t(lang, "searching"), reply_markup=ReplyKeyboardRemove())
-    menu = await main_menu(lang)
-    if not found:
-        await message.answer(t(lang, "no_places"), reply_markup=menu)
+    if not await get_nearby_candidates():
+        await message.answer(t(lang, "no_places"), reply_markup=await main_menu(lang))
         return
-    lines = [f"<b>{esc(t(lang, 'nearest'))}</b>\n"]
-    for d, obj in found[:5]:
-        if d >= 1:
-            dist = f"{d:.1f} {t(lang, 'km')}"
-        else:
-            dist = f"{int(d * 1000)} {t(lang, 'm')}"
-        cat = label(obj["category_icon"], tr(obj["category_name"], lang))
-        lines.append(
-            f"• <b>{esc(tr(obj['title'], lang))}</b> ({esc(cat)}), {dist}\n"
-            f"  <a href=\"{map_link(obj['lat'], obj['lon'])}\">{esc(t(lang, 'on_map'))}</a>"
-        )
-    await message.answer("\n".join(lines), reply_markup=menu, disable_web_page_preview=True)
+    text, kb = await nearby_view(lat, lon, "all", 0, lang)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("nb:"))
+async def nearby_filter_cb(call: CallbackQuery):
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
+    try:
+        _, raw_lat, raw_lon, cat, raw_radius = call.data.split(":")
+        lat, lon, radius = float(raw_lat), float(raw_lon), int(raw_radius)
+    except ValueError:
+        await call.answer()
+        return
+    text, kb = await nearby_view(lat, lon, cat, radius, lang)
+    try:
+        await call.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+    except Exception:
+        pass  # то же самое содержимое: Telegram не даёт изменить сообщение на такое же
+    await call.answer()
 
 
 # --- Пожертвования ---

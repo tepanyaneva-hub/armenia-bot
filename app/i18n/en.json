@@ -30,5 +30,8 @@
   "link_article": "📄 Article",
   "link_other": "🔗 Link",
   "route_map": "🧭 Route on map",
-  "stops_title": "Route stops:"
+  "stops_title": "Route stops:",
+  "filter_all": "All",
+  "radius_any": "Any distance",
+  "nearby_empty_filter": "Nothing found with these filters. Try a larger distance or choose “All”."
 }
