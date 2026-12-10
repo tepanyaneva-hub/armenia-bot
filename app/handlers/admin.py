@@ -13,6 +13,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
 from app.db.queries import (
+    add_contact,
+    add_link,
+    delete_contact,
+    delete_link,
+    get_contacts_admin,
+    get_links_admin,
+    toggle_contact_consent,
     add_photo,
     delete_all_photos,
     delete_last_photo,
@@ -64,6 +71,19 @@ class AddCard(StatesGroup):
     region = State()
     field = State()
     location = State()
+
+
+class AddContact(StatesGroup):
+    kind = State()
+    value = State()
+    consent = State()
+    note = State()
+
+
+class AddLink(StatesGroup):
+    kind = State()
+    url = State()
+    title = State()
 
 
 class AddPhoto(StatesGroup):
@@ -307,6 +327,11 @@ def card_text(card: dict) -> str:
     )
     lines.append(f"Описание: {desc_langs}")
     lines.append(f"Фото: {card.get('photo_count', 0)}")
+    lines.append(
+        f"Контакты: {card.get('contact_count', 0)} "
+        f"(показываются: {card.get('contact_public', 0)})"
+    )
+    lines.append(f"Ссылки: {card.get('link_count', 0)}")
     description = tr(card["description"], "ru")
     if description:
         short = description if len(description) <= 300 else description[:300] + "..."
@@ -324,7 +349,11 @@ def card_kb(card: dict) -> InlineKeyboardMarkup:
         [
             btn("✏️ Изменить", f"adm:e:{card['id']}"),
             btn(f"📷 Фото ({card.get('photo_count', 0)})", f"adm:p:{card['id']}"),
-        ]
+        ],
+        [
+            btn(f"📞 Контакты ({card.get('contact_count', 0)})", f"adm:c:{card['id']}"),
+            btn(f"🔗 Ссылки ({card.get('link_count', 0)})", f"adm:l:{card['id']}"),
+        ],
     ]
     for status in (STATUS_VERIFIED, STATUS_DRAFT, STATUS_HIDDEN):
         if status != card["status"]:
@@ -670,4 +699,312 @@ async def photo_delete_all(call: CallbackQuery):
     await call.message.edit_text(
         photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"])
     )
+    await call.answer("Удалено")
+
+
+# ---------- контакты ----------
+
+CONTACT_KINDS = {
+    "phone": "📞 Телефон",
+    "telegram": "✈️ Telegram",
+    "instagram": "📷 Instagram",
+    "email": "✉️ Email",
+    "website": "🌐 Сайт",
+    "other": "• Другое",
+}
+CONTACT_ICONS = {key: label.split()[0] for key, label in CONTACT_KINDS.items()}
+
+
+async def contacts_view(object_id: int, prefix: str = ""):
+    card = await get_object_admin(object_id)
+    contacts = await get_contacts_admin(object_id)
+    lines = [
+        f"<b>Контакты: {esc(tr(card['title'], 'ru'))}</b>",
+        "Пользователям показываются только контакты с отметкой «владелец разрешил».",
+        "",
+    ]
+    rows = []
+    if not contacts:
+        lines.append("Контактов пока нет.")
+    for i, c in enumerate(contacts, 1):
+        status = "✅ показывается" if c["consent_given"] else "🔒 скрыт"
+        icon = CONTACT_ICONS.get(c["kind"], "•")
+        lines.append(f"{i}. {icon} {esc(c['value'])}: {status}")
+        if c["consent_note"]:
+            lines.append(f"    <i>{esc(c['consent_note'])}</i>")
+        rows.append(
+            [
+                btn(f"{i}. 👁 показ вкл/выкл", f"adm:ct:{c['id']}"),
+                btn(f"{i}. 🗑 удалить", f"adm:cd:{c['id']}"),
+            ]
+        )
+    rows.append([btn("➕ Добавить контакт", f"adm:ca:{object_id}")])
+    rows.append([btn("⬅️ К карточке", f"adm:o:{object_id}")])
+    text = "\n".join(lines)
+    if prefix:
+        text = f"{prefix}\n\n{text}"
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("adm:c:"))
+async def contacts_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    object_id = int(call.data.split(":")[2])
+    if not await get_object_admin(object_id):
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    text, kb = await contacts_view(object_id)
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:ca:"))
+async def contact_add_start(call: CallbackQuery, state: FSMContext):
+    object_id = int(call.data.split(":")[2])
+    await state.clear()
+    await state.set_state(AddContact.kind)
+    await state.update_data(object_id=object_id)
+    items = list(CONTACT_KINDS.items())
+    rows = [
+        [btn(items[i][1], f"adm:ck:{items[i][0]}"), btn(items[i + 1][1], f"adm:ck:{items[i + 1][0]}")]
+        for i in range(0, len(items), 2)
+    ]
+    rows.append([btn("⬅️ Отмена", f"adm:c:{object_id}")])
+    await call.message.edit_text(
+        "Какой это контакт?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await call.answer()
+
+
+@router.callback_query(AddContact.kind, F.data.startswith("adm:ck:"))
+async def contact_kind(call: CallbackQuery, state: FSMContext):
+    kind = call.data.split(":")[2]
+    if kind not in CONTACT_KINDS:
+        await call.answer()
+        return
+    data = await state.get_data()
+    await state.update_data(kind=kind)
+    await state.set_state(AddContact.value)
+    await call.message.edit_text(
+        f"{CONTACT_KINDS[kind]}\nНапишите сам контакт сообщением "
+        "(номер телефона, @имя, адрес почты или ссылку).",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[btn("⬅️ Отмена", f"adm:c:{data['object_id']}")]]
+        ),
+    )
+    await call.answer()
+
+
+@router.message(AddContact.value, F.text, ~F.text.startswith("/"))
+async def contact_value(message: Message, state: FSMContext):
+    await state.update_data(value=message.text.strip()[:255])
+    await state.set_state(AddContact.consent)
+    data = await state.get_data()
+    await message.answer(
+        "Владелец разрешил показывать этот контакт пользователям бота?",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("✅ Да, разрешил(а)", "adm:cy:1")],
+                [btn("🔒 Нет, пока не показывать", "adm:cy:0")],
+                [btn("⬅️ Отмена", f"adm:c:{data['object_id']}")],
+            ]
+        ),
+    )
+
+
+async def save_contact(state: FSMContext, consent: bool, note: str | None) -> int:
+    data = await state.get_data()
+    await add_contact(data["object_id"], data["kind"], data["value"], consent, note)
+    await state.clear()
+    return data["object_id"]
+
+
+@router.callback_query(AddContact.consent, F.data.startswith("adm:cy:"))
+async def contact_consent(call: CallbackQuery, state: FSMContext):
+    if call.data.split(":")[2] == "1":
+        await state.set_state(AddContact.note)
+        data = await state.get_data()
+        await call.message.edit_text(
+            "Где и как владелец разрешил? Например: «в переписке 12.03». "
+            "Эта заметка видна только вам.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[btn("⏭ Пропустить", "adm:cx:1")]]
+            ),
+        )
+    else:
+        object_id = await save_contact(state, False, None)
+        text, kb = await contacts_view(object_id, "Сохранено (пока скрыт).")
+        await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.message(AddContact.note, F.text, ~F.text.startswith("/"))
+async def contact_note(message: Message, state: FSMContext):
+    object_id = await save_contact(state, True, message.text.strip()[:500])
+    text, kb = await contacts_view(object_id, "Сохранено.")
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(AddContact.note, F.data == "adm:cx:1")
+async def contact_note_skip(call: CallbackQuery, state: FSMContext):
+    object_id = await save_contact(state, True, None)
+    text, kb = await contacts_view(object_id, "Сохранено.")
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:ct:"))
+async def contact_toggle(call: CallbackQuery):
+    object_id = await toggle_contact_consent(int(call.data.split(":")[2]))
+    if object_id is None:
+        await call.answer("Контакт не найден", show_alert=True)
+        return
+    text, kb = await contacts_view(object_id)
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer("Готово")
+
+
+@router.callback_query(F.data.startswith("adm:cd:"))
+async def contact_delete(call: CallbackQuery):
+    object_id = await delete_contact(int(call.data.split(":")[2]))
+    if object_id is None:
+        await call.answer("Контакт не найден", show_alert=True)
+        return
+    text, kb = await contacts_view(object_id)
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer("Удалено")
+
+
+# ---------- ссылки ----------
+
+LINK_KINDS = {
+    "map": "🗺 Карта",
+    "blog": "📖 Блог",
+    "video": "🎬 Видео",
+    "website": "🌐 Сайт",
+    "article": "📄 Статья",
+    "other": "🔗 Другое",
+}
+
+
+async def links_view(object_id: int, prefix: str = ""):
+    card = await get_object_admin(object_id)
+    links = await get_links_admin(object_id)
+    lines = [
+        f"<b>Ссылки: {esc(tr(card['title'], 'ru'))}</b>",
+        "В карточке для пользователей ссылки показываются кнопками.",
+        "",
+    ]
+    rows = []
+    if not links:
+        lines.append("Ссылок пока нет.")
+    for i, x in enumerate(links, 1):
+        kind = LINK_KINDS.get(x["kind"], LINK_KINDS["other"])
+        title = tr(x["title"], "ru")
+        shown = f"{kind} ({esc(title)})" if title else kind
+        lines.append(f"{i}. {shown}\n    {esc(x['url'])}")
+        rows.append([btn(f"{i}. 🗑 удалить", f"adm:ld:{x['id']}")])
+    rows.append([btn("➕ Добавить ссылку", f"adm:la:{object_id}")])
+    rows.append([btn("⬅️ К карточке", f"adm:o:{object_id}")])
+    text = "\n".join(lines)
+    if prefix:
+        text = f"{prefix}\n\n{text}"
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("adm:l:"))
+async def links_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    object_id = int(call.data.split(":")[2])
+    if not await get_object_admin(object_id):
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    text, kb = await links_view(object_id)
+    await call.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:la:"))
+async def link_add_start(call: CallbackQuery, state: FSMContext):
+    object_id = int(call.data.split(":")[2])
+    await state.clear()
+    await state.set_state(AddLink.kind)
+    await state.update_data(object_id=object_id)
+    items = list(LINK_KINDS.items())
+    rows = [
+        [btn(items[i][1], f"adm:lk:{items[i][0]}"), btn(items[i + 1][1], f"adm:lk:{items[i + 1][0]}")]
+        for i in range(0, len(items), 2)
+    ]
+    rows.append([btn("⬅️ Отмена", f"adm:l:{object_id}")])
+    await call.message.edit_text(
+        "Какая это ссылка?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await call.answer()
+
+
+@router.callback_query(AddLink.kind, F.data.startswith("adm:lk:"))
+async def link_kind(call: CallbackQuery, state: FSMContext):
+    kind = call.data.split(":")[2]
+    if kind not in LINK_KINDS:
+        await call.answer()
+        return
+    data = await state.get_data()
+    await state.update_data(kind=kind)
+    await state.set_state(AddLink.url)
+    await call.message.edit_text(
+        f"{LINK_KINDS[kind]}\nОтправьте адрес ссылки сообщением (например, https://...).",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[btn("⬅️ Отмена", f"adm:l:{data['object_id']}")]]
+        ),
+    )
+    await call.answer()
+
+
+@router.message(AddLink.url, F.text, ~F.text.startswith("/"))
+async def link_url(message: Message, state: FSMContext):
+    url = message.text.strip()
+    if " " in url or "." not in url:
+        await message.answer("Это не похоже на ссылку. Отправьте адрес вида https://...")
+        return
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    await state.update_data(url=url[:1000])
+    await state.set_state(AddLink.title)
+    await message.answer(
+        "Подпись на кнопке (по-русски). Например: «Мой пост про этот дом». "
+        "Если пропустить, будет стандартная надпись («Блог», «Видео» и т. д.).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn("⏭ Пропустить", "adm:lt:1")]]),
+    )
+
+
+async def save_link(state: FSMContext, title: str | None) -> int:
+    data = await state.get_data()
+    await add_link(data["object_id"], data["kind"], data["url"], {"ru": title} if title else None)
+    await state.clear()
+    return data["object_id"]
+
+
+@router.message(AddLink.title, F.text, ~F.text.startswith("/"))
+async def link_title(message: Message, state: FSMContext):
+    object_id = await save_link(state, message.text.strip()[:60])
+    text, kb = await links_view(object_id, "Сохранено.")
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.callback_query(AddLink.title, F.data == "adm:lt:1")
+async def link_title_skip(call: CallbackQuery, state: FSMContext):
+    object_id = await save_link(state, None)
+    text, kb = await links_view(object_id, "Сохранено.")
+    await call.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:ld:"))
+async def link_delete(call: CallbackQuery):
+    object_id = await delete_link(int(call.data.split(":")[2]))
+    if object_id is None:
+        await call.answer("Ссылка не найдена", show_alert=True)
+        return
+    text, kb = await links_view(object_id)
+    await call.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
     await call.answer("Удалено")

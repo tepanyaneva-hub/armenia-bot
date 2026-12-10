@@ -256,9 +256,22 @@ async def get_object_admin(object_id: int) -> dict | None:
                 )
             )
         ).scalar_one()
+        consent_flags = (
+            await session.execute(
+                select(Contact.consent_given).where(Contact.object_id == obj.id)
+            )
+        ).scalars().all()
+        link_count = (
+            await session.execute(
+                select(func.count(Link.id)).where(Link.object_id == obj.id)
+            )
+        ).scalar_one()
         return {
             "id": obj.id,
             "photo_count": photo_count,
+            "contact_count": len(consent_flags),
+            "contact_public": sum(1 for flag in consent_flags if flag),
+            "link_count": link_count,
             "status": obj.status,
             "category_key": category.key if category else "",
             "category_icon": (category.icon or "") if category else "",
@@ -390,3 +403,92 @@ async def delete_all_photos(object_id: int) -> int:
             await session.delete(item)
         await session.commit()
         return len(items)
+
+
+# ---------- контакты и ссылки (админка) ----------
+
+async def get_contacts_admin(object_id: int) -> list[dict]:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Contact).where(Contact.object_id == object_id).order_by(Contact.sort_order, Contact.id)
+        )
+        return [
+            {
+                "id": c.id,
+                "kind": c.kind,
+                "value": c.value,
+                "consent_given": bool(c.consent_given),
+                "consent_note": c.consent_note or "",
+            }
+            for c in result.scalars().all()
+        ]
+
+
+async def add_contact(
+    object_id: int, kind: str, value: str, consent_given: bool, consent_note: str | None
+) -> int:
+    async with SessionLocal() as session:
+        contact = Contact(
+            object_id=object_id,
+            kind=kind,
+            value=value,
+            consent_given=consent_given,
+            consent_date=_now() if consent_given else None,
+            consent_note=consent_note,
+        )
+        session.add(contact)
+        await session.commit()
+        return contact.id
+
+
+async def toggle_contact_consent(contact_id: int) -> int | None:
+    """Переключает «владелец разрешил показывать». Возвращает номер карточки."""
+    async with SessionLocal() as session:
+        contact = await session.get(Contact, contact_id)
+        if contact is None:
+            return None
+        contact.consent_given = not contact.consent_given
+        contact.consent_date = _now() if contact.consent_given else None
+        await session.commit()
+        return contact.object_id
+
+
+async def delete_contact(contact_id: int) -> int | None:
+    async with SessionLocal() as session:
+        contact = await session.get(Contact, contact_id)
+        if contact is None:
+            return None
+        object_id = contact.object_id
+        await session.delete(contact)
+        await session.commit()
+        return object_id
+
+
+async def get_links_admin(object_id: int) -> list[dict]:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Link).where(Link.object_id == object_id).order_by(Link.sort_order, Link.id)
+        )
+        return [
+            {"id": x.id, "kind": x.kind, "url": x.url, "title": x.title or {}}
+            for x in result.scalars().all()
+        ]
+
+
+async def add_link(object_id: int, kind: str, url: str, title: dict | None) -> int:
+    async with SessionLocal() as session:
+        link = Link(object_id=object_id, kind=kind, url=url, title=title)
+        session.add(link)
+        await session.commit()
+        return link.id
+
+
+async def delete_link(link_id: int) -> int | None:
+    async with SessionLocal() as session:
+        link = await session.get(Link, link_id)
+        if link is None:
+            return None
+        object_id = link.object_id
+        await session.delete(link)
+        await session.commit()
+        return object_id
