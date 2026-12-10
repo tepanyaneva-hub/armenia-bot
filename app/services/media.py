@@ -29,3 +29,25 @@ async def save_local_copy(bot: Bot, file_id: str, uid: str) -> None:
         await bot.download(file_id, destination=MEDIA_DIR / f"{uid}.jpg")
     except Exception:
         logging.exception("Не удалось сохранить копию фото")
+
+
+async def send_videos(message: Message, file_ids: list[str]) -> None:
+    """Отправляет видео по одному (до 3 штук). Ошибка с видео не мешает остальному."""
+    for file_id in file_ids[:3]:
+        try:
+            await message.answer_video(file_id)
+        except Exception:
+            logging.exception("Не удалось отправить видео")
+
+
+async def save_local_video(bot: Bot, file_id: str, uid: str, size: int | None) -> None:
+    """Копия видео на сервере. Telegram позволяет боту скачивать файлы только до 20 МБ,
+    поэтому более крупные видео остаются только в Telegram."""
+    if size and size > 20 * 1024 * 1024:
+        logging.info("Видео больше 20 МБ: локальная копия не делается")
+        return
+    try:
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        await bot.download(file_id, destination=MEDIA_DIR / f"{uid}.mp4")
+    except Exception:
+        logging.exception("Не удалось сохранить копию видео")

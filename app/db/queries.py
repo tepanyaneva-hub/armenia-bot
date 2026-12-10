@@ -129,9 +129,22 @@ async def get_object_card(object_id: int) -> dict | None:
                 .limit(10)
             )
         ).scalars().all()
+        videos = (
+            await session.execute(
+                select(Media.file_ref)
+                .where(
+                    Media.object_id == obj.id,
+                    Media.kind == "video",
+                    Media.permission_confirmed.is_(True),
+                )
+                .order_by(Media.sort_order, Media.id)
+                .limit(3)
+            )
+        ).scalars().all()
         return {
             "id": obj.id,
             "photos": list(photos),
+            "videos": list(videos),
             "category_key": category.key if category else "",
             "title": obj.title or {},
             "subtitle": obj.subtitle or {},
@@ -256,6 +269,13 @@ async def get_object_admin(object_id: int) -> dict | None:
                 )
             )
         ).scalar_one()
+        video_count = (
+            await session.execute(
+                select(func.count(Media.id)).where(
+                    Media.object_id == obj.id, Media.kind == "video"
+                )
+            )
+        ).scalar_one()
         consent_flags = (
             await session.execute(
                 select(Contact.consent_given).where(Contact.object_id == obj.id)
@@ -269,6 +289,7 @@ async def get_object_admin(object_id: int) -> dict | None:
         return {
             "id": obj.id,
             "photo_count": photo_count,
+            "video_count": video_count,
             "contact_count": len(consent_flags),
             "contact_public": sum(1 for flag in consent_flags if flag),
             "link_count": link_count,
@@ -492,3 +513,67 @@ async def delete_link(link_id: int) -> int | None:
         await session.delete(link)
         await session.commit()
         return object_id
+
+
+# ---------- видео (админка) ----------
+
+async def add_video(object_id: int, file_id: str) -> str:
+    """Добавляет видео к карточке. Возвращает uid записи."""
+    async with SessionLocal() as session:
+        count = (
+            await session.execute(
+                select(func.count(Media.id)).where(
+                    Media.object_id == object_id, Media.kind == "video"
+                )
+            )
+        ).scalar_one()
+        media = Media(
+            object_id=object_id,
+            kind="video",
+            storage="telegram",
+            file_ref=file_id,
+            permission_confirmed=True,
+            sort_order=count,
+        )
+        session.add(media)
+        await session.commit()
+        return media.uid
+
+
+async def get_video_ids(object_id: int) -> list[str]:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Media.file_ref)
+            .where(Media.object_id == object_id, Media.kind == "video")
+            .order_by(Media.sort_order, Media.id)
+            .limit(3)
+        )
+        return list(result.scalars().all())
+
+
+async def delete_last_video(object_id: int) -> bool:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Media)
+            .where(Media.object_id == object_id, Media.kind == "video")
+            .order_by(Media.sort_order.desc(), Media.id.desc())
+            .limit(1)
+        )
+        media = result.scalar_one_or_none()
+        if media is None:
+            return False
+        await session.delete(media)
+        await session.commit()
+        return True
+
+
+async def delete_all_videos(object_id: int) -> int:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(Media).where(Media.object_id == object_id, Media.kind == "video")
+        )
+        items = result.scalars().all()
+        for item in items:
+            await session.delete(item)
+        await session.commit()
+        return len(items)

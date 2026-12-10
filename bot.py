@@ -34,7 +34,7 @@ from app.db.queries import (
 from app.handlers import admin
 from app.i18n import LANGUAGES, t, tr
 from app.services.backup import backup_loop
-from app.services.media import send_photos
+from app.services.media import send_photos, send_videos
 
 router = Router()
 
@@ -253,9 +253,10 @@ async def item_cb(call: CallbackQuery):
         for c in card["contacts"]:
             parts.append(f"{CONTACT_ICONS.get(c['kind'], '•')} {esc(c['value'])}")
     text = "\n".join(parts)
-    if card["photos"]:
-        # Фото отправляем альбомом, а текст с кнопками отдельным сообщением под ним
+    if card["photos"] or card["videos"]:
+        # Фото (альбомом) и видео отправляем сначала, а текст с кнопками отдельным сообщением под ними
         await send_photos(call.message, card["photos"])
+        await send_videos(call.message, card["videos"])
         await call.message.answer(
             text, reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
         )

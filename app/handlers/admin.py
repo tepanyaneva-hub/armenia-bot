@@ -20,6 +20,10 @@ from aiogram.types import (
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
 from app.db.queries import (
+    add_video,
+    delete_all_videos,
+    delete_last_video,
+    get_video_ids,
     add_contact,
     add_link,
     delete_contact,
@@ -43,7 +47,7 @@ from app.db.queries import (
 )
 from app.i18n import tr
 from app.services.backup import backup_database, prune, zip_media
-from app.services.media import save_local_copy, send_photos
+from app.services.media import save_local_copy, save_local_video, send_photos, send_videos
 
 router = Router()
 # Все обработчики этого файла работают только для администраторов
@@ -92,6 +96,10 @@ class AddLink(StatesGroup):
     kind = State()
     url = State()
     title = State()
+
+
+class AddVideo(StatesGroup):
+    waiting = State()
 
 
 class AddPhoto(StatesGroup):
@@ -335,7 +343,7 @@ def card_text(card: dict) -> str:
         f"{code.upper()} {'✅' if card['description'].get(code) else '—'}" for code in LANGS
     )
     lines.append(f"Описание: {desc_langs}")
-    lines.append(f"Фото: {card.get('photo_count', 0)}")
+    lines.append(f"Фото: {card.get('photo_count', 0)}, видео: {card.get('video_count', 0)}")
     lines.append(
         f"Контакты: {card.get('contact_count', 0)} "
         f"(показываются: {card.get('contact_public', 0)})"
@@ -357,7 +365,10 @@ def card_kb(card: dict) -> InlineKeyboardMarkup:
     rows = [
         [
             btn("✏️ Изменить", f"adm:e:{card['id']}"),
-            btn(f"📷 Фото ({card.get('photo_count', 0)})", f"adm:p:{card['id']}"),
+            btn(
+                f"📷 Фото и видео ({card.get('photo_count', 0)}+{card.get('video_count', 0)})",
+                f"adm:p:{card['id']}",
+            ),
         ],
         [
             btn(f"📞 Контакты ({card.get('contact_count', 0)})", f"adm:c:{card['id']}"),
@@ -573,7 +584,7 @@ async def edit_region(call: CallbackQuery, state: FSMContext):
 
 # ---------- фото ----------
 
-def photo_menu_kb(object_id: int, count: int) -> InlineKeyboardMarkup:
+def photo_menu_kb(object_id: int, count: int, video_count: int = 0) -> InlineKeyboardMarkup:
     rows = [[btn("➕ Добавить фото", f"adm:pa:{object_id}")]]
     if count:
         rows.append([btn("👁 Показать фото", f"adm:pv:{object_id}")])
@@ -581,6 +592,14 @@ def photo_menu_kb(object_id: int, count: int) -> InlineKeyboardMarkup:
             [
                 btn("🗑 Удалить последнее", f"adm:pd:{object_id}"),
                 btn("🗑 Удалить все", f"adm:px:{object_id}"),
+            ]
+        )
+    rows.append([btn("🎬 Добавить видео", f"adm:va:{object_id}")])
+    if video_count:
+        rows.append(
+            [
+                btn("🎞 Показать видео", f"adm:vv:{object_id}"),
+                btn("🗑 Удалить последнее видео", f"adm:vd:{object_id}"),
             ]
         )
     rows.append([btn("⬅️ К карточке", f"adm:o:{object_id}")])
@@ -591,6 +610,7 @@ def photo_menu_text(card: dict) -> str:
     return (
         f"<b>{esc(tr(card['title'], 'ru'))}</b>\n"
         f"Фото в карточке: {card['photo_count']}\n"
+        f"Видео в карточке: {card.get('video_count', 0)}\n"
         "Первое фото считается главным. Пользователи видят до 10 фото."
     )
 
@@ -603,7 +623,7 @@ async def photo_menu(call: CallbackQuery, state: FSMContext):
         await call.answer("Карточка не найдена", show_alert=True)
         return
     await call.message.edit_text(
-        photo_menu_text(card), reply_markup=photo_menu_kb(card["id"], card["photo_count"])
+        photo_menu_text(card), reply_markup=photo_menu_kb(card["id"], card["photo_count"], card.get("video_count", 0))
     )
     await call.answer()
 
@@ -680,7 +700,7 @@ async def photo_delete_last(call: CallbackQuery):
     ok = await delete_last_photo(object_id)
     card = await get_object_admin(object_id)
     await call.message.edit_text(
-        photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"])
+        photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"], card.get("video_count", 0))
     )
     await call.answer("Удалено" if ok else "Фото нет")
 
@@ -706,7 +726,7 @@ async def photo_delete_all(call: CallbackQuery):
     await delete_all_photos(object_id)
     card = await get_object_admin(object_id)
     await call.message.edit_text(
-        photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"])
+        photo_menu_text(card), reply_markup=photo_menu_kb(object_id, card["photo_count"], card.get("video_count", 0))
     )
     await call.answer("Удалено")
 
@@ -1051,3 +1071,67 @@ async def backup_cmd(message: Message):
 async def backup_cb(call: CallbackQuery):
     await call.answer("Готовлю копию...")
     await do_backup(call.message)
+
+
+# ---------- видео ----------
+
+@router.callback_query(F.data.startswith("adm:va:"))
+async def video_add_start(call: CallbackQuery, state: FSMContext):
+    object_id = int(call.data.split(":")[2])
+    await state.clear()
+    await state.set_state(AddVideo.waiting)
+    await state.update_data(object_id=object_id)
+    await call.message.edit_text(
+        "Отправьте видео сообщением. Лучше короткое (до 1-2 минут).\n"
+        "Отправляйте именно как <b>видео</b>, а не как файл. Когда закончите, нажмите «Готово».\n"
+        "Пользователям показываются до 3 видео карточки.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[btn("✅ Готово", f"adm:pdone:{object_id}")]]
+        ),
+    )
+    await call.answer()
+
+
+@router.message(AddVideo.waiting, F.video)
+async def video_add(message: Message, state: FSMContext):
+    data = await state.get_data()
+    object_id = data["object_id"]
+    video = message.video
+    uid = await add_video(object_id, video.file_id)
+    await save_local_video(message.bot, video.file_id, uid, video.file_size)
+    await message.answer(
+        "✅ Видео добавлено. Можно отправить ещё или нажать «Готово».",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[btn("✅ Готово", f"adm:pdone:{object_id}")]]
+        ),
+    )
+
+
+@router.message(AddVideo.waiting, F.document)
+async def video_as_file(message: Message):
+    await message.answer(
+        "Это файл, а не видео. Отправьте ролик как обычное видео "
+        "(без галочки «Отправить как файл»)."
+    )
+
+
+@router.callback_query(F.data.startswith("adm:vv:"))
+async def video_preview(call: CallbackQuery):
+    file_ids = await get_video_ids(int(call.data.split(":")[2]))
+    if not file_ids:
+        await call.answer("Видео пока нет", show_alert=True)
+        return
+    await send_videos(call.message, file_ids)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:vd:"))
+async def video_delete_last(call: CallbackQuery):
+    object_id = int(call.data.split(":")[2])
+    ok = await delete_last_video(object_id)
+    card = await get_object_admin(object_id)
+    await call.message.edit_text(
+        photo_menu_text(card),
+        reply_markup=photo_menu_kb(object_id, card["photo_count"], card.get("video_count", 0)),
+    )
+    await call.answer("Удалено" if ok else "Видео нет")
