@@ -185,3 +185,15 @@ class RouteStop(Base):
     place_id: Mapped[int] = mapped_column(ForeignKey("objects.id", ondelete="CASCADE"))
     position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     note: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class Setting(Base):
+    """Настройки проекта: ключ -> значение (например, реквизиты для пожертвований)."""
+
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )

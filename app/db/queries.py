@@ -17,6 +17,7 @@ from app.db.models import (
     Link,
     Media,
     Region,
+    Setting,
     User,
 )
 from app.db.session import SessionLocal
@@ -577,3 +578,26 @@ async def delete_all_videos(object_id: int) -> int:
             await session.delete(item)
         await session.commit()
         return len(items)
+
+
+# ---------- настройки проекта ----------
+
+async def get_setting(key: str) -> dict | None:
+    async with SessionLocal() as session:
+        setting = await session.get(Setting, key)
+        return dict(setting.value) if setting else None
+
+
+async def set_setting(key: str, value: dict | None) -> None:
+    """Сохраняет настройку. Пустое значение (None или {}) удаляет её."""
+    async with SessionLocal() as session:
+        setting = await session.get(Setting, key)
+        if not value:
+            if setting is not None:
+                await session.delete(setting)
+        elif setting is None:
+            session.add(Setting(key=key, value=value))
+        else:
+            setting.value = value
+            setting.updated_at = _now()
+        await session.commit()

@@ -29,11 +29,13 @@ from app.db.queries import (
     get_nearby_candidates,
     get_object_card,
     get_objects,
+    get_setting,
     set_language,
 )
 from app.handlers import admin
 from app.i18n import LANGUAGES, t, tr
 from app.services.backup import backup_loop
+from app.services.donate import format_details
 from app.services.media import send_photos, send_videos
 
 router = Router()
@@ -324,9 +326,11 @@ async def donate_cb(call: CallbackQuery):
     if DONATE_URL:
         rows.append([InlineKeyboardButton(text=t(lang, "donate_open"), url=DONATE_URL)])
     rows.append(back_to_menu(lang))
-    await call.message.edit_text(
-        esc(t(lang, "donate_text")), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
-    )
+    text = esc(t(lang, "donate_text"))
+    details = tr(await get_setting("donate_details") or {}, lang)
+    if details:
+        text += "\n\n" + format_details(details)
+    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await call.answer()
 
 

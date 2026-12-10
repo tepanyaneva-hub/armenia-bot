@@ -20,6 +20,8 @@ from aiogram.types import (
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
 from app.db.queries import (
+    get_setting,
+    set_setting,
     add_video,
     delete_all_videos,
     delete_last_video,
@@ -47,6 +49,7 @@ from app.db.queries import (
 )
 from app.i18n import tr
 from app.services.backup import backup_database, prune, zip_media
+from app.services.donate import format_details
 from app.services.media import save_local_copy, save_local_video, send_photos, send_videos
 
 router = Router()
@@ -98,6 +101,10 @@ class AddLink(StatesGroup):
     title = State()
 
 
+class EditDonate(StatesGroup):
+    text = State()
+
+
 class AddVideo(StatesGroup):
     waiting = State()
 
@@ -139,6 +146,7 @@ def menu_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [btn("➕ Добавить карточку", "adm:add")],
             [btn("📋 Все карточки", "adm:list")],
+            [btn("💛 Поддержка проекта", "adm:don")],
             [btn("💾 Резервная копия", "adm:backup")],
             [btn("✖️ Закрыть", "adm:close")],
         ]
@@ -1135,3 +1143,88 @@ async def video_delete_last(call: CallbackQuery):
         reply_markup=photo_menu_kb(object_id, card["photo_count"], card.get("video_count", 0)),
     )
     await call.answer("Удалено" if ok else "Видео нет")
+
+
+# ---------- поддержка проекта (реквизиты для пожертвований) ----------
+
+DONATE_KEY = "donate_details"
+
+
+async def donate_view(prefix: str = ""):
+    details = await get_setting(DONATE_KEY) or {}
+    lines = [
+        "<b>Поддержка проекта</b>",
+        "Это реквизиты, которые пользователи видят в разделе «Поддержать проект». "
+        "Для каждого языка можно указать свои (например, российскую карту для русского "
+        "и армянскую для армянского). Если для языка пусто, показывается русский вариант.",
+        "",
+    ]
+    for code in LANGS:
+        text = details.get(code)
+        lines.append(f"<b>{code.upper()}:</b> " + (f"\n{format_details(text)}" if text else "не задано"))
+        lines.append("")
+    rows = [[btn(f"✏️ {code.upper()}", f"adm:dn:{code}") for code in LANGS]]
+    rows.append([btn("⬅️ В админку", "adm:menu")])
+    text = "\n".join(lines).rstrip()
+    if prefix:
+        text = f"{prefix}\n\n{text}"
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "adm:don")
+async def donate_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await donate_view()
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:dn:"))
+async def donate_edit_start(call: CallbackQuery, state: FSMContext):
+    code = call.data.split(":")[2]
+    if code not in LANGS:
+        await call.answer()
+        return
+    await state.clear()
+    await state.set_state(EditDonate.text)
+    await state.update_data(code=code)
+    await call.message.edit_text(
+        f"<b>Реквизиты для языка {code.upper()}</b>\n\n"
+        "Напишите текст сообщением. Например:\n"
+        "Карта: `0000 0000 0000 0000`\n"
+        "Получатель: Имя Ф.\n\n"
+        "Всё, что вы возьмёте в обратные кавычки (`), пользователь сможет скопировать "
+        "одним нажатием. Номер карты лучше оформлять так.\n\n"
+        "Не указывайте срок действия карты и код CVV.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("🗑 Очистить этот язык", f"adm:dc:{code}")],
+                [btn("⬅️ Отмена", "adm:don")],
+            ]
+        ),
+    )
+    await call.answer()
+
+
+@router.message(EditDonate.text, F.text, ~F.text.startswith("/"))
+async def donate_save(message: Message, state: FSMContext):
+    data = await state.get_data()
+    code = data["code"]
+    details = await get_setting(DONATE_KEY) or {}
+    details[code] = message.text.strip()[:1500]
+    await set_setting(DONATE_KEY, details)
+    await state.clear()
+    text, kb = await donate_view("Сохранено. Так это увидят пользователи, см. ниже.")
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("adm:dc:"))
+async def donate_clear(call: CallbackQuery, state: FSMContext):
+    code = call.data.split(":")[2]
+    await state.clear()
+    details = await get_setting(DONATE_KEY) or {}
+    details.pop(code, None)
+    await set_setting(DONATE_KEY, details or None)
+    text, kb = await donate_view("Очищено.")
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
