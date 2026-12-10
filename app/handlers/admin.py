@@ -20,6 +20,10 @@ from aiogram.types import (
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
 from app.db.queries import (
+    add_route_stop,
+    delete_route_stop,
+    get_route_stops_admin,
+    move_route_stop,
     get_setting,
     set_setting,
     add_video,
@@ -357,6 +361,8 @@ def card_text(card: dict) -> str:
         f"(показываются: {card.get('contact_public', 0)})"
     )
     lines.append(f"Ссылки: {card.get('link_count', 0)}")
+    if card.get("category_key") == "routes":
+        lines.append(f"Остановки: {card.get('stop_count', 0)}")
     description = tr(card["description"], "ru")
     if description:
         short = description if len(description) <= 300 else description[:300] + "..."
@@ -383,6 +389,8 @@ def card_kb(card: dict) -> InlineKeyboardMarkup:
             btn(f"🔗 Ссылки ({card.get('link_count', 0)})", f"adm:l:{card['id']}"),
         ],
     ]
+    if card.get("category_key") == "routes":
+        rows.append([btn(f"🧭 Остановки ({card.get('stop_count', 0)})", f"adm:s:{card['id']}")])
     for status in (STATUS_VERIFIED, STATUS_DRAFT, STATUS_HIDDEN):
         if status != card["status"]:
             rows.append([btn(STATUS_ACTIONS[status], f"adm:st:{card['id']}:{status}")])
@@ -1228,3 +1236,127 @@ async def donate_clear(call: CallbackQuery, state: FSMContext):
     text, kb = await donate_view("Очищено.")
     await call.message.edit_text(text, reply_markup=kb)
     await call.answer()
+
+
+# ---------- остановки маршрута ----------
+
+async def stops_view(route_id: int, prefix: str = ""):
+    card = await get_object_admin(route_id)
+    stops = await get_route_stops_admin(route_id)
+    lines = [
+        f"<b>Остановки: {esc(tr(card['title'], 'ru'))}</b>",
+        "Порядок в списке = порядок прохождения маршрута. "
+        "Пользователи видят только остановки со статусом «проверено».",
+        "",
+    ]
+    rows = []
+    if not stops:
+        lines.append("Остановок пока нет.")
+    for i, st in enumerate(stops, 1):
+        mark = STATUS_LABELS.get(st["status"], "?").split()[0]
+        lines.append(f"{i}. {mark} {esc(tr(st['title'], 'ru'))}")
+        rows.append(
+            [
+                btn(f"{i} ⬆️", f"adm:su:{st['stop_id']}"),
+                btn(f"{i} ⬇️", f"adm:sd:{st['stop_id']}"),
+                btn(f"{i} 🗑", f"adm:sx:{st['stop_id']}"),
+            ]
+        )
+    rows.append([btn("➕ Добавить остановку", f"adm:sa:{route_id}")])
+    rows.append([btn("⬅️ К карточке", f"adm:o:{route_id}")])
+    text = "\n".join(lines)
+    if prefix:
+        text = f"{prefix}\n\n{text}"
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("adm:s:"))
+async def stops_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    route_id = int(call.data.split(":")[2])
+    if not await get_object_admin(route_id):
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    text, kb = await stops_view(route_id)
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:sa:"))
+async def stop_add_choose_category(call: CallbackQuery):
+    route_id = int(call.data.split(":")[2])
+    rows = [
+        [btn(category_label(c), f"adm:sc:{route_id}:{c['key']}")]
+        for c in await get_categories()
+        if c["key"] != "routes"
+    ]
+    rows.append([btn("⬅️ Отмена", f"adm:s:{route_id}")])
+    await call.message.edit_text(
+        "Из какого раздела выбрать место?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:sc:"))
+async def stop_add_choose_place(call: CallbackQuery):
+    _, _, raw_route, key = call.data.split(":")
+    route_id = int(raw_route)
+    objects = await list_objects_admin(key)
+    rows = [
+        [
+            btn(
+                f"{STATUS_LABELS.get(o['status'], '?').split()[0]} {tr(o['title'], 'ru')}",
+                f"adm:sp:{route_id}:{o['id']}",
+            )
+        ]
+        for o in objects
+    ]
+    rows.append([btn("⬅️ К разделам", f"adm:sa:{route_id}")])
+    text = "Выберите место (📝 черновик, ✅ проверено, 🙈 скрыто):"
+    if not objects:
+        text = "В этом разделе пока нет карточек."
+    await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:sp:"))
+async def stop_add_place(call: CallbackQuery):
+    _, _, raw_route, raw_place = call.data.split(":")
+    route_id = int(raw_route)
+    added = await add_route_stop(route_id, int(raw_place))
+    text, kb = await stops_view(route_id, "Остановка добавлена." if added else "Это место уже в маршруте.")
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:su:"))
+async def stop_up(call: CallbackQuery):
+    route_id = await move_route_stop(int(call.data.split(":")[2]), -1)
+    if route_id is None:
+        await call.answer("Остановка не найдена", show_alert=True)
+        return
+    text, kb = await stops_view(route_id)
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:sd:"))
+async def stop_down(call: CallbackQuery):
+    route_id = await move_route_stop(int(call.data.split(":")[2]), 1)
+    if route_id is None:
+        await call.answer("Остановка не найдена", show_alert=True)
+        return
+    text, kb = await stops_view(route_id)
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:sx:"))
+async def stop_remove(call: CallbackQuery):
+    route_id = await delete_route_stop(int(call.data.split(":")[2]))
+    if route_id is None:
+        await call.answer("Остановка не найдена", show_alert=True)
+        return
+    text, kb = await stops_view(route_id, "Остановка убрана из маршрута.")
+    await call.message.edit_text(text, reply_markup=kb)
+    await call.answer("Убрано")

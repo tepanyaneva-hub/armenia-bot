@@ -28,5 +28,7 @@
   "link_video": "🎬 Video",
   "link_website": "🌐 Website",
   "link_article": "📄 Article",
-  "link_other": "🔗 Link"
+  "link_other": "🔗 Link",
+  "route_map": "🧭 Route on map",
+  "stops_title": "Route stops:"
 }

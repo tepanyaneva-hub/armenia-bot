@@ -17,6 +17,7 @@ from app.db.models import (
     Link,
     Media,
     Region,
+    RouteStop,
     Setting,
     User,
 )
@@ -142,8 +143,20 @@ async def get_object_card(object_id: int) -> dict | None:
                 .limit(3)
             )
         ).scalars().all()
+        stop_rows = (
+            await session.execute(
+                select(GuideObject.id, GuideObject.title, GuideObject.lat, GuideObject.lon)
+                .join(RouteStop, RouteStop.place_id == GuideObject.id)
+                .where(RouteStop.route_id == obj.id, GuideObject.status == STATUS_VERIFIED)
+                .order_by(RouteStop.position, RouteStop.id)
+            )
+        ).all()
         return {
             "id": obj.id,
+            "stops": [
+                {"id": r.id, "title": r.title or {}, "lat": r.lat, "lon": r.lon}
+                for r in stop_rows
+            ],
             "photos": list(photos),
             "videos": list(videos),
             "category_key": category.key if category else "",
@@ -277,6 +290,11 @@ async def get_object_admin(object_id: int) -> dict | None:
                 )
             )
         ).scalar_one()
+        stop_count = (
+            await session.execute(
+                select(func.count(RouteStop.id)).where(RouteStop.route_id == obj.id)
+            )
+        ).scalar_one()
         consent_flags = (
             await session.execute(
                 select(Contact.consent_given).where(Contact.object_id == obj.id)
@@ -291,6 +309,7 @@ async def get_object_admin(object_id: int) -> dict | None:
             "id": obj.id,
             "photo_count": photo_count,
             "video_count": video_count,
+            "stop_count": stop_count,
             "contact_count": len(consent_flags),
             "contact_public": sum(1 for flag in consent_flags if flag),
             "link_count": link_count,
@@ -601,3 +620,88 @@ async def set_setting(key: str, value: dict | None) -> None:
             setting.value = value
             setting.updated_at = _now()
         await session.commit()
+
+
+# ---------- остановки маршрута (админка) ----------
+
+async def get_route_stops_admin(route_id: int) -> list[dict]:
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(RouteStop.id, RouteStop.place_id, GuideObject.title, GuideObject.status)
+            .join(GuideObject, GuideObject.id == RouteStop.place_id)
+            .where(RouteStop.route_id == route_id)
+            .order_by(RouteStop.position, RouteStop.id)
+        )
+        return [
+            {"stop_id": r.id, "place_id": r.place_id, "title": r.title or {}, "status": r.status}
+            for r in result.all()
+        ]
+
+
+async def add_route_stop(route_id: int, place_id: int) -> bool:
+    """Добавляет место в конец маршрута. False, если оно уже в маршруте."""
+    if route_id == place_id:
+        return False
+    async with SessionLocal() as session:
+        existing = (
+            await session.execute(
+                select(RouteStop.id).where(
+                    RouteStop.route_id == route_id, RouteStop.place_id == place_id
+                )
+            )
+        ).first()
+        if existing:
+            return False
+        count = (
+            await session.execute(
+                select(func.count(RouteStop.id)).where(RouteStop.route_id == route_id)
+            )
+        ).scalar_one()
+        session.add(RouteStop(route_id=route_id, place_id=place_id, position=count))
+        await session.commit()
+        return True
+
+
+async def move_route_stop(stop_id: int, direction: int) -> int | None:
+    """Сдвигает остановку выше (-1) или ниже (+1). Возвращает номер маршрута."""
+    async with SessionLocal() as session:
+        stop = await session.get(RouteStop, stop_id)
+        if stop is None:
+            return None
+        route_id = stop.route_id
+        stops = (
+            await session.execute(
+                select(RouteStop)
+                .where(RouteStop.route_id == route_id)
+                .order_by(RouteStop.position, RouteStop.id)
+            )
+        ).scalars().all()
+        idx = next(i for i, s in enumerate(stops) if s.id == stop_id)
+        new_idx = idx + direction
+        if 0 <= new_idx < len(stops):
+            stops[idx], stops[new_idx] = stops[new_idx], stops[idx]
+        for i, s in enumerate(stops):
+            s.position = i
+        await session.commit()
+        return route_id
+
+
+async def delete_route_stop(stop_id: int) -> int | None:
+    async with SessionLocal() as session:
+        stop = await session.get(RouteStop, stop_id)
+        if stop is None:
+            return None
+        route_id = stop.route_id
+        await session.delete(stop)
+        await session.flush()
+        rest = (
+            await session.execute(
+                select(RouteStop)
+                .where(RouteStop.route_id == route_id)
+                .order_by(RouteStop.position, RouteStop.id)
+            )
+        ).scalars().all()
+        for i, s in enumerate(rest):
+            s.position = i
+        await session.commit()
+        return route_id

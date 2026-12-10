@@ -28,5 +28,7 @@
   "link_video": "🎬 Видео",
   "link_website": "🌐 Сайт",
   "link_article": "📄 Статья",
-  "link_other": "🔗 Ссылка"
+  "link_other": "🔗 Ссылка",
+  "route_map": "🧭 Маршрут на карте",
+  "stops_title": "Остановки маршрута:"
 }

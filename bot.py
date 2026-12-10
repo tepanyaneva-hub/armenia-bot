@@ -4,7 +4,7 @@ import logging
 import math
 import socket
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
@@ -40,6 +40,25 @@ from app.services.media import send_photos, send_videos
 
 router = Router()
 
+# Номера сообщений с фото и видео, отправленных вместе с карточкой (по чатам).
+# При любом нажатии кнопки их удаляем, чтобы они не копились в чате.
+MEDIA_MESSAGES: dict[int, list[int]] = {}
+
+
+class ClearMediaMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        message = getattr(event, "message", None)
+        if message is not None:
+            for message_id in MEDIA_MESSAGES.pop(message.chat.id, []):
+                try:
+                    await message.bot.delete_message(message.chat.id, message_id)
+                except Exception:
+                    pass  # сообщение уже удалено или слишком старое
+        return await handler(event, data)
+
+
+router.callback_query.outer_middleware(ClearMediaMiddleware())
+
 CHOOSE_LANGUAGE = "Выберите язык / Choose your language / Ընտրեք լեզուն"
 LANG_BUTTONS = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English", "hy": "🇦🇲 Հայերեն"}
 CONTACT_ICONS = {"phone": "📞", "telegram": "✈️", "instagram": "📷", "email": "✉️", "website": "🌐"}
@@ -61,6 +80,14 @@ def haversine_km(lat1, lon1, lat2, lon2) -> float:
 
 def map_link(lat, lon) -> str:
     return f"https://www.google.com/maps?q={lat},{lon}"
+
+
+def route_link(stops: list) -> str | None:
+    """Ссылка на маршрут через все остановки с координатами (нужно хотя бы две)."""
+    points = [f"{s['lat']},{s['lon']}" for s in stops if s["lat"] is not None and s["lon"] is not None]
+    if len(points) < 2:
+        return None
+    return "https://www.google.com/maps/dir/" + "/".join(points)
 
 
 def label(icon: str, text: str) -> str:
@@ -115,8 +142,20 @@ def section_kb(key: str, objects: list, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def item_kb(key: str, card: dict, lang: str) -> InlineKeyboardMarkup:
+def item_kb(key: str, card: dict, lang: str, back_data: str | None = None) -> InlineKeyboardMarkup:
     rows = []
+    for i, stop in enumerate(card.get("stops", []), 1):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{i}. {tr(stop['title'], lang)}",
+                    callback_data=f"stop:{card['id']}:{stop['id']}",
+                )
+            ]
+        )
+    route_url = route_link(card.get("stops", []))
+    if route_url:
+        rows.append([InlineKeyboardButton(text=t(lang, "route_map"), url=route_url)])
     for link in card["links"][:5]:
         url = link["url"]
         if not url.startswith(("http://", "https://")):
@@ -132,7 +171,9 @@ def item_kb(key: str, card: dict, lang: str) -> InlineKeyboardMarkup:
                 )
             ]
         )
-    rows.append([InlineKeyboardButton(text=t(lang, "back_list"), callback_data=f"sec:{key}")])
+    rows.append(
+        [InlineKeyboardButton(text=t(lang, "back_list"), callback_data=back_data or f"sec:{key}")]
+    )
     rows.append(back_to_menu(lang))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -236,6 +277,12 @@ async def item_cb(call: CallbackQuery):
     if not card:
         await call.answer(t(lang, "card_not_found"), show_alert=True)
         return
+    await show_card(call, lang, key, card)
+
+
+async def show_card(
+    call: CallbackQuery, lang: str, key: str, card: dict, back_data: str | None = None
+) -> None:
     parts = [f"<b>{esc(tr(card['title'], lang))}</b>"]
     subtitle = tr(card["subtitle"], lang)
     if subtitle:
@@ -254,19 +301,45 @@ async def item_cb(call: CallbackQuery):
         parts.append("")
         for c in card["contacts"]:
             parts.append(f"{CONTACT_ICONS.get(c['kind'], '•')} {esc(c['value'])}")
+    if card.get("stops"):
+        parts.append("")
+        parts.append(f"🧭 {esc(t(lang, 'stops_title'))}")
     text = "\n".join(parts)
     if card["photos"] or card["videos"]:
         # Фото (альбомом) и видео отправляем сначала, а текст с кнопками отдельным сообщением под ними
-        await send_photos(call.message, card["photos"])
-        await send_videos(call.message, card["videos"])
+        ids = await send_photos(call.message, card["photos"])
+        ids += await send_videos(call.message, card["videos"])
         await call.message.answer(
-            text, reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
+            text, reply_markup=item_kb(key, card, lang, back_data), disable_web_page_preview=True
         )
+        MEDIA_MESSAGES[call.message.chat.id] = ids
+        try:
+            await call.message.delete()  # убираем старое сообщение со списком
+        except Exception:
+            pass
     else:
         await call.message.edit_text(
-            text, reply_markup=item_kb(key, card, lang), disable_web_page_preview=True
+            text, reply_markup=item_kb(key, card, lang, back_data), disable_web_page_preview=True
         )
     await call.answer()
+
+
+@router.callback_query(F.data.startswith("stop:"))
+async def stop_cb(call: CallbackQuery):
+    lang = await require_lang_cb(call)
+    if not lang:
+        return
+    try:
+        _, raw_route, raw_place = call.data.split(":")
+        route = await get_object_card(int(raw_route))
+        card = await get_object_card(int(raw_place))
+    except ValueError:
+        route = card = None
+    if not route or not card:
+        await call.answer(t(lang, "card_not_found"), show_alert=True)
+        return
+    back = f"item:{route['category_key']}:{route['id']}"
+    await show_card(call, lang, card["category_key"], card, back_data=back)
 
 
 # --- «Рядом со мной» ---

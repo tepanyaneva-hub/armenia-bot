@@ -1,4 +1,4 @@
-"""Работа с фотографиями."""
+"""Работа с фотографиями и видео."""
 import logging
 
 from aiogram import Bot
@@ -9,17 +9,35 @@ from app.config import BASE_DIR
 MEDIA_DIR = BASE_DIR / "media"
 
 
-async def send_photos(message: Message, file_ids: list[str]) -> None:
-    """Отправляет фото одним альбомом (до 10 штук). Ошибка с фото не мешает остальному."""
+async def send_photos(message: Message, file_ids: list[str]) -> list[int]:
+    """Отправляет фото одним альбомом (до 10 штук).
+    Возвращает номера отправленных сообщений (чтобы потом их можно было удалить).
+    Ошибка с фото не мешает остальному."""
     if not file_ids:
-        return
+        return []
     try:
         if len(file_ids) == 1:
-            await message.answer_photo(file_ids[0])
+            sent = [await message.answer_photo(file_ids[0])]
         else:
-            await message.answer_media_group([InputMediaPhoto(media=f) for f in file_ids[:10]])
+            sent = await message.answer_media_group(
+                [InputMediaPhoto(media=f) for f in file_ids[:10]]
+            )
+        return [m.message_id for m in sent]
     except Exception:
         logging.exception("Не удалось отправить фото")
+        return []
+
+
+async def send_videos(message: Message, file_ids: list[str]) -> list[int]:
+    """Отправляет видео по одному (до 3 штук). Возвращает номера сообщений."""
+    ids = []
+    for file_id in file_ids[:3]:
+        try:
+            sent = await message.answer_video(file_id)
+            ids.append(sent.message_id)
+        except Exception:
+            logging.exception("Не удалось отправить видео")
+    return ids
 
 
 async def save_local_copy(bot: Bot, file_id: str, uid: str) -> None:
@@ -29,15 +47,6 @@ async def save_local_copy(bot: Bot, file_id: str, uid: str) -> None:
         await bot.download(file_id, destination=MEDIA_DIR / f"{uid}.jpg")
     except Exception:
         logging.exception("Не удалось сохранить копию фото")
-
-
-async def send_videos(message: Message, file_ids: list[str]) -> None:
-    """Отправляет видео по одному (до 3 штук). Ошибка с видео не мешает остальному."""
-    for file_id in file_ids[:3]:
-        try:
-            await message.answer_video(file_id)
-        except Exception:
-            logging.exception("Не удалось отправить видео")
 
 
 async def save_local_video(bot: Bot, file_id: str, uid: str, size: int | None) -> None:
