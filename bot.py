@@ -33,6 +33,7 @@ from app.db.queries import (
 )
 from app.handlers import admin
 from app.i18n import LANGUAGES, t, tr
+from app.services.backup import backup_loop
 from app.services.media import send_photos
 
 router = Router()
@@ -362,7 +363,11 @@ async def main():
     dp = Dispatcher()
     dp.include_router(admin.router)  # админка должна идти первой
     dp.include_router(router)
-    await dp.start_polling(bot)
+    backup_task = asyncio.create_task(backup_loop(bot))  # ежедневные копии базы
+    try:
+        await dp.start_polling(bot)
+    finally:
+        backup_task.cancel()
 
 
 if __name__ == "__main__":

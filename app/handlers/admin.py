@@ -2,13 +2,20 @@
 
 Часть 1: добавление карточки по шагам, список карточек, смена статуса.
 """
+import asyncio
 import html
 
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
@@ -35,6 +42,7 @@ from app.db.queries import (
     set_object_text,
 )
 from app.i18n import tr
+from app.services.backup import backup_database, prune, zip_media
 from app.services.media import save_local_copy, send_photos
 
 router = Router()
@@ -123,6 +131,7 @@ def menu_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [btn("➕ Добавить карточку", "adm:add")],
             [btn("📋 Все карточки", "adm:list")],
+            [btn("💾 Резервная копия", "adm:backup")],
             [btn("✖️ Закрыть", "adm:close")],
         ]
     )
@@ -1008,3 +1017,37 @@ async def link_delete(call: CallbackQuery):
     text, kb = await links_view(object_id)
     await call.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
     await call.answer("Удалено")
+
+
+# ---------- резервная копия по запросу ----------
+
+async def do_backup(message: Message) -> None:
+    await message.answer("Готовлю резервную копию...")
+    db_path = await asyncio.to_thread(backup_database, "manual")
+    await asyncio.to_thread(prune, "manual", 5)
+    await message.answer_document(
+        FSInputFile(db_path),
+        caption="💾 База данных: карточки, контакты, ссылки, список фото.",
+    )
+    media_zip = await asyncio.to_thread(zip_media)
+    if media_zip:
+        try:
+            await message.answer_document(FSInputFile(media_zip), caption="🖼 Копии фото")
+        finally:
+            media_zip.unlink(missing_ok=True)
+    else:
+        await message.answer(
+            "Копии фото в архив не вошли: их ещё нет или они больше 45 МБ. "
+            "Они хранятся на сервере в папке media."
+        )
+
+
+@router.message(Command("backup"))
+async def backup_cmd(message: Message):
+    await do_backup(message)
+
+
+@router.callback_query(F.data == "adm:backup")
+async def backup_cb(call: CallbackQuery):
+    await call.answer("Готовлю копию...")
+    await do_backup(call.message)
