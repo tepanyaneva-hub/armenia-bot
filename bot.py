@@ -37,6 +37,7 @@ from app.i18n import LANGUAGES, t, tr
 from app.services.backup import backup_loop
 from app.services.donate import format_details
 from app.services.media import send_photos, send_videos
+from app.services.stats import StatsMiddleware
 
 router = Router()
 
@@ -522,6 +523,8 @@ async def main():
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
+    dp.message.outer_middleware(StatsMiddleware())
+    dp.callback_query.outer_middleware(StatsMiddleware())
     dp.include_router(admin.router)  # админка должна идти первой
     dp.include_router(router)
     backup_task = asyncio.create_task(backup_loop(bot))  # ежедневные копии базы

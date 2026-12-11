@@ -20,6 +20,10 @@ from aiogram.types import (
 from app.config import ADMIN_IDS
 from app.db.models import STATUS_DRAFT, STATUS_HIDDEN, STATUS_VERIFIED
 from app.db.queries import (
+    delete_object,
+    get_event_totals,
+    get_titles,
+    get_user_stats,
     add_route_stop,
     delete_route_stop,
     get_route_stops_admin,
@@ -54,7 +58,13 @@ from app.db.queries import (
 from app.i18n import tr
 from app.services.backup import backup_database, prune, zip_media
 from app.services.donate import format_details
-from app.services.media import save_local_copy, save_local_video, send_photos, send_videos
+from app.services.media import (
+    delete_local_files,
+    save_local_copy,
+    save_local_video,
+    send_photos,
+    send_videos,
+)
 
 router = Router()
 # Все обработчики этого файла работают только для администраторов
@@ -150,6 +160,7 @@ def menu_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [btn("➕ Добавить карточку", "adm:add")],
             [btn("📋 Все карточки", "adm:list")],
+            [btn("📊 Статистика", "adm:stats:30")],
             [btn("💛 Поддержка проекта", "adm:don")],
             [btn("💾 Резервная копия", "adm:backup")],
             [btn("✖️ Закрыть", "adm:close")],
@@ -394,6 +405,7 @@ def card_kb(card: dict) -> InlineKeyboardMarkup:
     for status in (STATUS_VERIFIED, STATUS_DRAFT, STATUS_HIDDEN):
         if status != card["status"]:
             rows.append([btn(STATUS_ACTIONS[status], f"adm:st:{card['id']}:{status}")])
+    rows.append([btn("🗑 Удалить навсегда", f"adm:dx:{card['id']}")])
     rows.append([btn("⬅️ К списку", f"adm:lc:{card['category_key']}")])
     rows.append([btn("⬅️ В админку", "adm:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1360,3 +1372,136 @@ async def stop_remove(call: CallbackQuery):
     text, kb = await stops_view(route_id, "Остановка убрана из маршрута.")
     await call.message.edit_text(text, reply_markup=kb)
     await call.answer("Убрано")
+
+
+# ---------- удаление карточки насовсем ----------
+
+@router.callback_query(F.data.startswith("adm:dx:"))
+async def delete_ask(call: CallbackQuery):
+    object_id = int(call.data.split(":")[2])
+    card = await get_object_admin(object_id)
+    if not card:
+        await call.answer("Карточка не найдена", show_alert=True)
+        return
+    await call.message.edit_text(
+        f"Удалить карточку «{esc(tr(card['title'], 'ru'))}» <b>навсегда</b>?\n\n"
+        "Вместе с ней удалятся фото, видео, контакты, ссылки и остановки маршрутов "
+        "(из маршрутов это место тоже пропадёт). Если нужно просто убрать карточку из бота, "
+        "лучше нажмите «Скрыть».\n\n"
+        "Перед удалением бот сохранит копию базы и пришлёт её вам.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("🗑 Да, удалить навсегда", f"adm:dxy:{object_id}")],
+                [btn("⬅️ Нет, оставить", f"adm:o:{object_id}")],
+            ]
+        ),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm:dxy:"))
+async def delete_do(call: CallbackQuery):
+    object_id = int(call.data.split(":")[2])
+    if not await get_object_admin(object_id):
+        await call.answer("Карточка уже удалена", show_alert=True)
+        return
+    await call.answer("Удаляю...")
+    backup_path = await asyncio.to_thread(backup_database, "before_delete")
+    await asyncio.to_thread(prune, "before_delete", 5)
+    info = await delete_object(object_id)
+    if info:
+        await asyncio.to_thread(delete_local_files, info["media_uids"])
+    await call.message.edit_text(
+        "Карточка удалена. Копия базы перед удалением отправлена ниже.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("⬅️ К списку", f"adm:lc:{info['category_key']}")] if info else [],
+                [btn("⬅️ В админку", "adm:menu")],
+            ]
+        ),
+    )
+    try:
+        await call.message.answer_document(
+            FSInputFile(backup_path), caption="💾 Копия базы перед удалением карточки."
+        )
+    except Exception:
+        pass
+
+
+# ---------- статистика ----------
+
+STATS_PERIODS = {"7": 7, "30": 30, "0": None}
+LANGUAGE_NAMES = {"ru": "Русский", "en": "English", "hy": "Հայերեն", None: "ещё не выбрали"}
+
+
+async def stats_view(period: str):
+    days = STATS_PERIODS.get(period, 30)
+    label = f"за {days} дн." if days else "за всё время"
+    users = await get_user_stats()
+    totals = await get_event_totals(days)
+    categories = await get_categories()
+
+    lines = [
+        f"<b>📊 Статистика</b> ({label})",
+        "Ваши собственные нажатия не учитываются.",
+        "",
+        f"<b>Пользователи:</b> всего {users['total']}",
+        f"заходили за сутки: {users['active_1']}, за неделю: {users['active_7']}, "
+        f"за месяц: {users['active_30']}",
+    ]
+    langs = ", ".join(
+        f"{LANGUAGE_NAMES.get(code, code)}: {n}"
+        for code, n in sorted(users["by_language"].items(), key=lambda x: -x[1])
+    )
+    if langs:
+        lines.append(f"Языки: {langs}")
+
+    sections = sorted(
+        (
+            (totals.get(f"section:{c['key']}", 0), category_label(c))
+            for c in categories
+            if totals.get(f"section:{c['key']}", 0)
+        ),
+        reverse=True,
+    )
+    if sections:
+        lines += ["", "<b>Открывали разделы:</b>"]
+        lines += [f"• {esc(name)}: {n}" for n, name in sections]
+
+    card_counts = sorted(
+        ((n, int(key.split(":")[1])) for key, n in totals.items() if key.startswith("card:")),
+        reverse=True,
+    )[:10]
+    if card_counts:
+        titles = await get_titles([card_id for _, card_id in card_counts])
+        lines += ["", "<b>Популярные карточки:</b>"]
+        for n, card_id in card_counts:
+            title = tr(titles.get(card_id, {}), "ru") or f"№{card_id} (удалена)"
+            lines.append(f"• {esc(title)}: {n}")
+
+    lines += [
+        "",
+        "<b>Другое:</b>",
+        f"• запусков бота (/start): {totals.get('start', 0)}",
+        f"• нажатий «Что рядом»: {totals.get('nearby', 0)}, поисков по геопозиции: {totals.get('nearby_search', 0)}",
+        f"• открывали «Поддержать проект»: {totals.get('donate', 0)}",
+    ]
+    rows = [
+        [
+            btn(("✓ " if period == code else "") + name, f"adm:stats:{code}")
+            for code, name in (("7", "7 дней"), ("30", "30 дней"), ("0", "Всё время"))
+        ],
+        [btn("⬅️ В админку", "adm:menu")],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("adm:stats:"))
+async def stats_cb(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await stats_view(call.data.split(":")[2])
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass  # то же содержимое: Telegram не даёт изменить сообщение на такое же
+    await call.answer()

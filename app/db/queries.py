@@ -3,9 +3,10 @@
 Публично показываются только объекты со статусом «verified» (проверено),
 а контакты только с отметкой «владелец разрешил».
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.db.models import (
     STATUS_DRAFT,
@@ -19,6 +20,7 @@ from app.db.models import (
     Region,
     RouteStop,
     Setting,
+    StatsDaily,
     User,
 )
 from app.db.session import SessionLocal
@@ -707,3 +709,97 @@ async def delete_route_stop(stop_id: int) -> int | None:
             s.position = i
         await session.commit()
         return route_id
+
+
+# ---------- удаление карточки насовсем ----------
+
+async def delete_object(object_id: int) -> dict | None:
+    """Удаляет карточку вместе с контактами, ссылками, фото/видео и остановками маршрутов.
+    Возвращает раздел и идентификаторы файлов (чтобы удалить их копии с сервера)."""
+    async with SessionLocal() as session:
+        obj = await session.get(GuideObject, object_id)
+        if obj is None:
+            return None
+        category = await session.get(Category, obj.category_id)
+        uids = (
+            await session.execute(select(Media.uid).where(Media.object_id == object_id))
+        ).scalars().all()
+        info = {"category_key": category.key if category else "", "media_uids": list(uids)}
+        await session.execute(delete(Contact).where(Contact.object_id == object_id))
+        await session.execute(delete(Link).where(Link.object_id == object_id))
+        await session.execute(delete(Media).where(Media.object_id == object_id))
+        await session.execute(
+            delete(RouteStop).where(
+                (RouteStop.route_id == object_id) | (RouteStop.place_id == object_id)
+            )
+        )
+        await session.delete(obj)
+        await session.commit()
+        return info
+
+
+# ---------- статистика ----------
+
+async def record_event(telegram_id: int, key: str | None) -> None:
+    """Отмечает визит пользователя и (если есть ключ) прибавляет дневной счётчик."""
+    now = _now()
+    async with SessionLocal() as session:
+        user = (
+            await session.execute(select(User).where(User.telegram_id == telegram_id))
+        ).scalar_one_or_none()
+        if user is None:
+            session.add(User(telegram_id=telegram_id, language=None, last_seen=now))
+        else:
+            user.last_seen = now
+        if key:
+            stmt = (
+                sqlite_insert(StatsDaily)
+                .values(day=now.date().isoformat(), key=key, count=1)
+                .on_conflict_do_update(
+                    index_elements=["day", "key"],
+                    set_={"count": StatsDaily.count + 1},
+                )
+            )
+            await session.execute(stmt)
+        await session.commit()
+
+
+async def get_user_stats() -> dict:
+    now = _now()
+    async with SessionLocal() as session:
+        async def count_users(*conditions):
+            query = select(func.count(User.id))
+            for cond in conditions:
+                query = query.where(cond)
+            return (await session.execute(query)).scalar_one()
+
+        by_language = (
+            await session.execute(select(User.language, func.count(User.id)).group_by(User.language))
+        ).all()
+        return {
+            "total": await count_users(),
+            "active_1": await count_users(User.last_seen >= now - timedelta(days=1)),
+            "active_7": await count_users(User.last_seen >= now - timedelta(days=7)),
+            "active_30": await count_users(User.last_seen >= now - timedelta(days=30)),
+            "by_language": {lang: n for lang, n in by_language},
+        }
+
+
+async def get_event_totals(days: int | None) -> dict[str, int]:
+    """Суммы счётчиков за последние days дней (None = за всё время)."""
+    async with SessionLocal() as session:
+        query = select(StatsDaily.key, func.sum(StatsDaily.count)).group_by(StatsDaily.key)
+        if days:
+            cutoff = (_now() - timedelta(days=days)).date().isoformat()
+            query = query.where(StatsDaily.day >= cutoff)
+        return {key: int(total or 0) for key, total in (await session.execute(query)).all()}
+
+
+async def get_titles(ids: list[int]) -> dict[int, dict]:
+    if not ids:
+        return {}
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(GuideObject.id, GuideObject.title).where(GuideObject.id.in_(ids))
+        )
+        return {r.id: r.title or {} for r in result.all()}

@@ -60,3 +60,10 @@ async def save_local_video(bot: Bot, file_id: str, uid: str, size: int | None) -
         await bot.download(file_id, destination=MEDIA_DIR / f"{uid}.mp4")
     except Exception:
         logging.exception("Не удалось сохранить копию видео")
+
+
+def delete_local_files(uids: list[str]) -> None:
+    """Удаляет копии фото и видео на сервере (при удалении карточки)."""
+    for uid in uids:
+        for ext in (".jpg", ".mp4"):
+            (MEDIA_DIR / f"{uid}{ext}").unlink(missing_ok=True)
